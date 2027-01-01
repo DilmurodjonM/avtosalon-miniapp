@@ -36,13 +36,13 @@ async function enterContract(deps, userId, [code, name, contractor, total]) {
   await text(deps, userId, total);
 }
 
-test('button is on /start for admin and controller, not for foreman or accountant', async () => {
+test('button is on /start for admin, controller and accountant, not for foreman', async () => {
   const { deps, sent } = setup();
-  for (const id of [1, 4]) {
+  for (const id of [1, 4, 2]) {
     await text(deps, id, '/start');
     assert.ok(buttons(sent).includes('Новый договор'), `user ${id} should see the button`);
   }
-  for (const id of [2, 3]) {
+  for (const id of [3]) {
     await text(deps, id, '/start');
     assert.ok(!buttons(sent).includes('Новый договор'), `user ${id} should not see the button`);
   }
@@ -68,6 +68,14 @@ test('flow re-asks on a bad amount and keeps the step', async () => {
   assert.match(sent.at(-1).text, /целое число/);
   await text(deps, 1, '1000');
   assert.equal(deps.db.getContract('K2').total, 1000);
+});
+
+test('accountant contract is pending until admin approves', async () => {
+  const { deps, sent } = setup();
+  await enterContract(deps, 2, ['K6', 'Склад', 'ООО Эпсилон', '100000000']);
+  assert.equal(deps.db.getContract('K6').status, 'pending');
+  assert.equal(deps.db.getContract('K6').created_by, 2);
+  assert.match(sent.at(-1).text, /отправлен на утверждение/);
 });
 
 test('controller contract is pending; admins are asked to approve; act is blocked until approved', async () => {

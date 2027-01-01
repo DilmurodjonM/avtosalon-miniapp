@@ -47,7 +47,7 @@ function loadConfig(env = process.env) {
 const PERMS = {
   admin: new Set(['contract.create', 'contract.propose', 'budget.set', 'act.submit', 'act.approve', 'expense.add', 'sync.retry', 'view',
     'delivery.add', 'payment.add', 'close.day']),
-  accountant: new Set(['expense.add', 'view', 'payment.add', 'close.day']),
+  accountant: new Set(['contract.propose', 'expense.add', 'view', 'payment.add', 'close.day']),
   foreman: new Set(['act.submit', 'act.confirm', 'view', 'delivery.add']),
   // Controller (Shavkat): may propose a contract; it stays pending until an admin approves it.
   controller: new Set(['contract.propose', 'view']),
