@@ -291,6 +291,7 @@
   show('textBlock', !!layout.text);
   show('confirmBlock', !!layout.confirm);
   if (kind === 'delivery') $('confirmText').textContent = 'Тасдиқлайман: алоҳида етказиб бериш ёки шартнома суммаси ошди (доп. қатор қўшилади).';
+  if (kind === 'actpay' && !contracts.length) $('err').textContent = 'Тасдиқланган акт йўқ. Аввал акт прораб ва администратор томонидан тасдиқланиши керак.';
   if (kind === 'payment') $('confirmText').textContent = 'Тасдиқлайман: бу аванс ёки алоҳида тўлов.';
   $('quick').hidden = quickTexts.length === 0;
   if (!contracts.length && layout.contract) $('noContracts').hidden = false;
