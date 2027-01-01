@@ -2,7 +2,7 @@
 // Run: node --test miniapp-forms.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadConfig, openStore, parseWebAppData, handleUpdate, handleCallback, createMoySklad, localDayKey, setupMenuButton } from './bot.mjs';
+import { loadConfig, openStore, parseWebAppData, handleUpdate, handleCallback, createMoySklad, localDayKey, setupMenuButton, formKinds } from './bot.mjs';
 
 const TZ = 'Asia/Tashkent';
 const TODAY = localDayKey(new Date(), TZ);
@@ -133,4 +133,15 @@ test('setupMenuButton does nothing when APP_URL is empty', async () => {
   deps.tg.call = async (method) => { calls.push(method); return true; };
   assert.equal(await setupMenuButton(deps), false);
   assert.equal(calls.length, 0);
+});
+
+test('home button lists only the forms this role may open', async () => {
+  const { deps, sent } = setup();
+  await handleUpdate({ message: { from: { id: 3 }, chat: { id: 3 }, text: '/start' } }, deps);
+  const home = sent.at(-1).extra.reply_markup.inline_keyboard.flat().find((b) => b.web_app?.url.includes('kind=home'));
+  assert.ok(home, 'foreman gets a home button');
+  const k = new URL(home.web_app.url).searchParams.get('k').split(',');
+  assert.ok(k.includes('delivery') && k.includes('act'));
+  assert.ok(!k.includes('expense') && !k.includes('contract') && !k.includes('payment'));
+  assert.deepEqual(formKinds('accountant').sort(), ['contract', 'expense', 'payment']);
 });

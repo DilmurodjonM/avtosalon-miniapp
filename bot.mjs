@@ -1060,6 +1060,13 @@ function contractNotActiveText(c) {
 // Button menu for the team. Nobody needs to type commands.
 // The Mini App URL carries the contract list and the form type, so the form
 // shows contracts as buttons instead of asking for codes.
+// Form kinds a role may open from the Mini App home tiles.
+function formKinds(role) {
+  const map = [['contract', 'contract.propose'], ['act', 'act.submit'], ['report', 'act.submit'],
+    ['delivery', 'delivery.add'], ['payment', 'payment.add'], ['expense', 'expense.add']];
+  return map.filter(([, perm]) => can(role, perm)).map(([k]) => k);
+}
+
 function menuKeyboard(role, deps, allContracts) {
   const rows = [];
   const base = deps.cfg.appUrl;
@@ -1074,6 +1081,13 @@ function menuKeyboard(role, deps, allContracts) {
     web_app: { url: `${base}?${new URLSearchParams({ kind, ...extra }).toString()}` },
   });
   const cbBtn = (label, callback_data, style) => ({ text: label, callback_data, style });
+  const kinds = formKinds(role);
+  if (base && kinds.length) {
+    rows.push([appBtn('Бош саҳифа', 'home', 'primary', {
+      k: kinds.join(','), c: contractParam, r: reportParam,
+      s: listParam(deps.db.listSupplierNames()), m: listParam(deps.db.listMaterialNames()),
+    })]);
+  }
   if (base && can(role, 'contract.propose')) rows.push([appBtn('Янги шартнома', 'contract', 'primary')]);
   if (base && can(role, 'act.submit')) rows.push([appBtn('Новый акт', 'act', 'primary', { c: contractParam })]);
   if (base && can(role, 'act.submit')) rows.push([appBtn('Отчёт за день', 'report', 'success', { c: reportParam })]);
@@ -1452,5 +1466,5 @@ if (isMain) {
 
 export {
   loadConfig, openStore, parseWebAppData, parseAmount, parseQty, buildDashboard, buildBalances, buildDailyClose,
-  saveDelivery, savePayment, handleUpdate, handleCallback, receiptNo, localDayKey, createMoySklad, setupMenuButton,
+  saveDelivery, savePayment, handleUpdate, handleCallback, receiptNo, localDayKey, createMoySklad, setupMenuButton, formKinds,
 };
