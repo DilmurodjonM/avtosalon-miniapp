@@ -192,6 +192,17 @@ function checkBudget(total, spent, amount) {
   return { ok: amount <= remaining, remaining };
 }
 
+// Payment status of a contract: paid in full, partly paid, or not paid yet.
+function contractPayStatus(c) {
+  if (c.paid >= c.total) return 'Оплачен полностью';
+  return c.paid > 0 ? 'Частично оплачен' : 'Не оплачен';
+}
+
+// One contract line for the contract list: code, name, status, paid, remaining.
+function contractListLine(c, currency) {
+  return `${c.code} ${c.name}\n  ${contractPayStatus(c)}\n  оплачено ${money(c.paid, currency)} из ${money(c.total, currency)} · остаток ${money(c.total - c.paid, currency)}`;
+}
+
 function money(n, currency) {
   return `${Number(n).toLocaleString('en-US')} ${currency}`;
 }
@@ -1198,9 +1209,7 @@ async function handleUpdate(update, deps) {
       if (!can(role, 'view')) return reply('Нет доступа.');
       const rows = db.listContracts();
       if (!rows.length) return reply('Договоров пока нет. Администратор: /contract add ...');
-      return reply(rows.map((c) =>
-        `${c.code} ${c.name}\n  ${money(c.paid, cur)} из ${money(c.total, cur)} · остаток ${money(c.total - c.paid, cur)}`,
-      ).join('\n'));
+      return reply(rows.map((c) => contractListLine(c, cur)).join('\n\n'));
     }
 
     case 'status': {
@@ -1311,9 +1320,7 @@ async function handleCallback(cb, deps) {
     if (action === 'contracts') {
       const rows = deps.db.listContracts();
       if (!rows.length) return deps.tg.sendMessage(chatId, 'Договоров пока нет. Их добавляет администратор.');
-      return deps.tg.sendMessage(chatId, rows.map((c) =>
-        `${c.code} ${c.name}\n  ${money(c.paid, deps.cfg.currency)} из ${money(c.total, deps.cfg.currency)} · остаток ${money(c.total - c.paid, deps.cfg.currency)}`,
-      ).join('\n'));
+      return deps.tg.sendMessage(chatId, rows.map((c) => contractListLine(c, deps.cfg.currency)).join('\n\n'));
     }
     if (action === 'balances') return deps.tg.sendMessage(chatId, buildBalances(deps));
     if (action === 'topay') {

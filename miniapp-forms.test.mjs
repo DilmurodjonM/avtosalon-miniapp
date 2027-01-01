@@ -145,3 +145,18 @@ test('home button lists only the forms this role may open', async () => {
   assert.ok(!k.includes('expense') && !k.includes('contract') && !k.includes('payment'));
   assert.deepEqual(formKinds('accountant').sort(), ['contract', 'expense', 'payment']);
 });
+
+test('contract list shows paid, partly paid or not paid, with paid and remaining amounts', async () => {
+  const { deps, sent } = setup();
+  await webApp(deps, 1, { kind: 'contract', code: 'K1', name: 'Каркас', contractor: 'ООО А', total: 1000000, note: '' });
+  await webApp(deps, 1, { kind: 'contract', code: 'K2', name: 'Офис', contractor: 'ООО Б', total: 500000, note: '' });
+  await webApp(deps, 1, { kind: 'contract', code: 'K3', name: 'Склад', contractor: 'ООО В', total: 200000, note: '' });
+  // K1 paid in full, K2 partly paid, K3 not paid
+  deps.db.createPayment({ contract_id: deps.db.getContract('K1').id, kind: 'expense', amount: 1000000, note: 'a', created_by: 1 });
+  deps.db.createPayment({ contract_id: deps.db.getContract('K2').id, kind: 'expense', amount: 200000, note: 'b', created_by: 1 });
+  await handleUpdate({ message: { from: { id: 1 }, chat: { id: 1 }, text: '/contracts' } }, deps);
+  const text = sent.at(-1).text;
+  assert.match(text, /K1 Каркас\n  Оплачен полностью\n  оплачено 1,000,000 UZS из 1,000,000 UZS · остаток 0 UZS/);
+  assert.match(text, /K2 Офис\n  Частично оплачен\n  оплачено 200,000 UZS из 500,000 UZS · остаток 300,000 UZS/);
+  assert.match(text, /K3 Склад\n  Не оплачен\n  оплачено 0 UZS из 200,000 UZS · остаток 200,000 UZS/);
+});
