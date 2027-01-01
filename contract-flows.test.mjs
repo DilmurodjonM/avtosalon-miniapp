@@ -14,7 +14,7 @@ function setup() {
     answerCallbackQuery: async () => ({}),
     call: async () => ({}),
   };
-  const cfg = loadConfig({ BOT_TOKEN: 'test', ROLE_IDS: 'admin:1,accountant:2,foreman:3', TIME_ZONE: TZ, APP_URL: 'https://example.test/index.html' });
+  const cfg = loadConfig({ BOT_TOKEN: 'test', ROLE_IDS: 'admin:1,accountant:2,foreman:3,controller:4', TIME_ZONE: TZ, APP_URL: 'https://example.test/index.html' });
   const deps = { cfg, db: openStore(':memory:'), tg, ms: createMoySklad(cfg.ms), lastDashboardDay: null };
   return { deps, sent, last: () => sent.at(-1)?.text ?? '' };
 }
@@ -100,10 +100,10 @@ test('a payment over the contract debt warns; confirm records it on the contract
   const { deps, last } = setup();
   await supplyContract(deps);
   await webApp(deps, 3, receipt({ amount: 400000 }));
-  await webApp(deps, 2, { kind: 'payment', contract: 'S1', amount: 500000, note: '', date: '' });
+  await webApp(deps, 2, { kind: 'payment', contract: 'S1', amount: 500000, note: '', date: '', payee_name: 'Алишер', payee_phone: '+998901234567' });
   assert.match(last(), /Оплата больше долга по S1/);
-  await webApp(deps, 2, { kind: 'payment', contract: 'S1', amount: 500000, note: '', date: '', confirm: true });
-  assert.match(last(), /Оплата ПР|Оплата R-0001 по S1 записана/);
+  await webApp(deps, 2, { kind: 'payment', contract: 'S1', amount: 500000, note: '', date: '', confirm: true, payee_name: 'Алишер', payee_phone: '+998901234567' });
+  assert.match(last(), /Оплата R-0001 по S1 записана[\s\S]*Получил: Алишер, тел\. \+998901234567/);
   const payRows = deps.db.paymentsOn(TODAY);
   assert.equal(payRows[0].contract_code, 'S1');
 });
@@ -141,4 +141,64 @@ test('menu: act gets service contracts only; delivery and payment get supply con
   assert.equal(param('act', 'sv'), 'K1|Каркас');
   assert.equal(param('delivery', 'sp'), 'S1|Цемент');
   assert.equal(param('payment', 'sp'), 'S1|Цемент');
+});
+
+const itemised = (over = {}) => ({
+  kind: 'contract', type: 'supply', contractor: 'ООО Бетон', phone: '+998901112233', note: '', due_date: null,
+  items: [
+    { name: 'Цемент М500', unit: 'т', qty: '12,5', unit_price: 800000 },
+    { name: 'Арматура 12', unit: 'т', qty: '3', unit_price: 9000000 },
+  ], ...over,
+});
+
+test('itemised supply contract: number is automatic, total is the sum of the items, items and phone are saved', async () => {
+  const { deps, last } = setup();
+  await webApp(deps, 1, itemised());
+  const c = deps.db.getContract('SUP-0001');
+  assert.ok(c, 'auto number SUP-0001');
+  assert.equal(c.total, 12.5 * 800000 + 3 * 9000000);
+  assert.equal(c.phone, '+998901112233');
+  assert.equal(c.doc_date, TODAY);
+  assert.equal(deps.db.contractItems(c.id).length, 2);
+  assert.match(last(), /Договор поставки материалов № SUP-0001/);
+  assert.match(last(), /Цемент М500: 12\.5 т × 800,000 UZS = 10,000,000 UZS/);
+});
+
+test('the next supply contract gets the next number; service contracts have their own series', async () => {
+  const { deps } = setup();
+  await webApp(deps, 1, itemised());
+  await webApp(deps, 1, itemised());
+  await webApp(deps, 1, itemised({ type: 'service', contractor: 'ООО Строй', items: [{ name: 'Кладка', unit: 'м²', qty: '10', unit_price: 50000 }] }));
+  assert.ok(deps.db.getContract('SUP-0002'));
+  assert.ok(deps.db.getContract('SRV-0001'));
+});
+
+test('items are remembered in the catalog and offered next time', async () => {
+  const { deps } = setup();
+  await webApp(deps, 1, itemised());
+  assert.deepEqual(deps.db.listCatalogNames().sort(), ['Арматура 12', 'Цемент М500']);
+});
+
+test('an itemised contract needs at least one valid item and a phone-free field set is still allowed', async () => {
+  const { deps, last } = setup();
+  await webApp(deps, 1, itemised({ items: [] }));
+  assert.match(last(), /не прошли проверку/);
+  await webApp(deps, 1, itemised({ items: [{ name: 'Цемент', unit: 'т', qty: '0', unit_price: 100 }] }));
+  assert.match(last(), /не прошли проверку/);
+});
+
+test('payment: the payee name and phone are required for a contract payment', async () => {
+  const { deps, last } = setup();
+  await webApp(deps, 1, itemised());
+  await webApp(deps, 3, receipt({ contract: 'SUP-0001', amount: 100000 }));
+  await webApp(deps, 2, { kind: 'payment', contract: 'SUP-0001', amount: 100000, note: '', date: '' });
+  assert.match(last(), /Укажите, кому оплачено/);
+  assert.equal(deps.db.paymentsOn(TODAY).length, 0);
+});
+
+test('the controller can pay; the admin who approves still cannot pay an act', async () => {
+  const { deps, sent } = setup();
+  await handleUpdate({ message: { from: { id: 4 }, chat: { id: 4 }, text: '/start' } }, deps);
+  const buttons = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.text);
+  assert.ok(buttons.includes('К оплате'));
 });

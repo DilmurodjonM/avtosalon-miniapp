@@ -54,6 +54,11 @@
   .primary:disabled { opacity: .5; }
   .err { color: var(--bad); min-height: 20px; margin-top: 10px; font-size: 14px; }
   .empty { color: var(--hint); }
+  .itemrow { background: var(--input); border-radius: 12px; padding: 10px; margin-bottom: 10px; }
+  .itemrow .line2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+  .itemrow .rowsum { align-self: center; color: var(--hint); font-size: 14px; }
+  .itemrow button { margin-top: 6px; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; font-size: 13px; }
+  .total { font-weight: 700; font-size: 18px; margin: 2px 0 0; }
   .tiles { display: grid; gap: 12px; margin-top: 8px; }
   .tile { display: block; text-decoration: none; color: var(--fg); background: var(--card); border-radius: 18px; padding: 20px 18px;
           border-left: 6px solid var(--gold); box-shadow: 0 2px 8px rgba(0,0,0,.07); }
@@ -77,14 +82,18 @@
 </div>
 
 <div class="card" id="contractFieldsBlock" hidden>
+  <p class="empty">Шартнома рақами ва санаси автоматик қўйилади (санаси — киритилган кун).</p>
   <div class="label">Шартнома тури</div>
   <select id="ctype"></select>
-  <div class="label">Шартнома коди (лотин ҳарфи, рақам ёки тире)</div>
-  <input id="ccode" autocomplete="off" autocapitalize="characters" maxlength="20" placeholder="масалан, K1">
-  <div class="label">Шартнома номи</div>
-  <input id="cname" autocomplete="off" maxlength="200" placeholder="масалан, Шоурум каркаси">
   <div class="label" id="cContractorLabel">Пудратчи</div>
-  <input id="ccontractor" autocomplete="off" maxlength="200" placeholder="пудратчи номи">
+  <input id="ccontractor" autocomplete="off" maxlength="200" placeholder="номи (компания ёки шахс)">
+  <div class="label">Телефон</div>
+  <input id="cphone" inputmode="tel" autocomplete="off" maxlength="30" placeholder="+998 __ ___ __ __">
+  <div class="label">Позициялар</div>
+  <div id="items"></div>
+  <button type="button" class="secondary" id="addItem">+ Позиция қўшиш</button>
+  <div class="label">Жами (ҳисобланган)</div>
+  <div class="total" id="ctotal">—</div>
   <div class="label">Тўлов муддати (ихтиёрий, келишилган сана)</div>
   <input id="cdue" type="date">
 </div>
@@ -132,10 +141,19 @@
   <div class="quick" id="quick"></div>
 </div>
 
+<div class="card" id="payeeBlock" hidden>
+  <div class="label">Кимга тўланди (исм)</div>
+  <input id="pname" autocomplete="off" maxlength="80" placeholder="олган шахс исми">
+  <div class="label">Телефон</div>
+  <input id="pphone" inputmode="tel" autocomplete="off" maxlength="30" placeholder="+998 __ ___ __ __">
+</div>
+
 <label class="check card" id="confirmBlock" hidden>
   <input type="checkbox" id="confirm">
   <span id="confirmText"></span>
 </label>
+
+<datalist id="iList"></datalist>
 
 <div class="err" id="err"></div>
 <div class="actions">
@@ -159,6 +177,7 @@
   });
   const suppliers = (params.get('s') || '').split(';').filter(Boolean);
   const materials = (params.get('m') || '').split(';').filter(Boolean);
+  const catalog = (params.get('ci') || '').split(';').filter(Boolean);
   // Ўлчов бирликлари: fixed list, so the form uses a dropdown.
   const UNITS = ['дона', 'кг', 'т', 'м³', 'м²', 'м', 'л', 'қоп', 'рулон'];
 
@@ -225,11 +244,12 @@
     expense:  { contract: 1, amount: 1, text: 1 },
     report:   { contract: 1, workers: 1, text: 1 },
     delivery: { contract: 1, material: 1, amount: 1, date: 1, text: 1, confirm: 1 },
-    payment:  { contract: 1, amount: 1, date: 1, text: 1, confirm: 1 },
-    contract: { contractFields: 1, amount: 1, text: 1 },
+    payment:  { contract: 1, amount: 1, date: 1, text: 1, payee: 1, confirm: 1 },
+    contract: { contractFields: 1, text: 1 },
   }[kind];
   show('contractBlock', !!layout.contract);
   show('contractFieldsBlock', !!layout.contractFields);
+  show('payeeBlock', !!layout.payee);
   show('workersBlock', !!layout.workers);
   show('supplierBlock', !!layout.supplier);
   show('materialBlock', !!layout.material);
@@ -254,6 +274,7 @@
 
   suppliers.forEach(name => { if (kind !== 'payment') $('sList').appendChild(new Option(name, name)); });
   materials.forEach(name => $('mList').appendChild(new Option(name, name)));
+  catalog.forEach(name => $('iList').appendChild(new Option(name, name)));
   UNITS.forEach(u => $('unit').appendChild(new Option(u, u)));
   [['service', 'Хизматлар (актлар)'], ['supply', 'Қурилиш материалларини етказиб бериш']]
     .forEach(([v, t]) => $('ctype').appendChild(new Option(t, v)));
@@ -290,7 +311,7 @@
     $('amount').value = digits ? fmt(digits) : '';
     check();
   });
-  ['material', 'analog', 'qty', 'noteNo', 'text', 'ccode', 'cname', 'ccontractor'].forEach(id => $(id).addEventListener('input', check));
+  ['material', 'analog', 'qty', 'noteNo', 'text', 'ccontractor', 'cphone', 'pname', 'pphone'].forEach(id => $(id).addEventListener('input', check));
   $('unit').addEventListener('change', check);
   $('day').addEventListener('change', check);
   $('confirm').addEventListener('change', check);
@@ -301,6 +322,53 @@
   $('cdue').addEventListener('input', check);
 
   const clean = s => s.replace(/\s+/g, ' ').trim();
+  const parseQ = v => {
+    const x = String(v).trim().replace(',', '.');
+    if (!/^\d+(\.\d{1,3})?$/.test(x)) return null;
+    const n = Number(x);
+    return n > 0 && n <= 1e9 ? n : null;
+  };
+
+  // Contract items: one row per item. Name comes from the catalog, unit from a dropdown, total is computed.
+  const itemRows = [];
+  function rowTotal(r) {
+    const q = parseQ(r.qty.value);
+    const p = Number(r.price.value.replace(/\s/g, ''));
+    return q !== null && Number.isSafeInteger(p) && p > 0 ? Math.round(q * p) : 0;
+  }
+  function refreshTotals() {
+    let t = 0;
+    itemRows.forEach(r => { const v = rowTotal(r); r.sum.textContent = v ? fmt(String(v)) + ' UZS' : ''; t += v; });
+    $('ctotal').textContent = t ? fmt(String(t)) + ' UZS' : '—';
+  }
+  function addItemRow() {
+    const wrap = document.createElement('div');
+    wrap.className = 'itemrow';
+    const name = document.createElement('input');
+    name.setAttribute('list', 'iList'); name.autocomplete = 'off'; name.maxLength = 80; name.placeholder = 'позиция номи';
+    const line1 = document.createElement('div'); line1.className = 'line2';
+    const unit = document.createElement('select'); UNITS.forEach(u => unit.appendChild(new Option(u, u)));
+    const qty = document.createElement('input'); qty.inputMode = 'decimal'; qty.autocomplete = 'off'; qty.placeholder = 'миқдор';
+    line1.append(unit, qty);
+    const line2 = document.createElement('div'); line2.className = 'line2';
+    const price = document.createElement('input'); price.inputMode = 'numeric'; price.autocomplete = 'off'; price.placeholder = 'нарх (UZS)';
+    const sum = document.createElement('div'); sum.className = 'rowsum';
+    line2.append(price, sum);
+    const rm = document.createElement('button'); rm.type = 'button'; rm.textContent = 'Ўчириш';
+    const rec = { name, unit, qty, price, sum };
+    [name, unit, qty].forEach(el => el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { refreshTotals(); check(); }));
+    price.addEventListener('input', () => {
+      const digits = price.value.replace(/\D/g, '');
+      price.value = digits ? fmt(digits) : '';
+      refreshTotals(); check();
+    });
+    rm.onclick = () => { wrap.remove(); itemRows.splice(itemRows.indexOf(rec), 1); refreshTotals(); check(); };
+    wrap.append(name, line1, line2, rm);
+    $('items').appendChild(wrap);
+    itemRows.push(rec);
+    refreshTotals();
+  }
+  $('addItem').onclick = () => { addItemRow(); check(); };
   function amountValue() {
     const n = Number($('amount').value.replace(/\s/g, ''));
     return Number.isSafeInteger(n) && n > 0 ? n : null;
@@ -324,14 +392,23 @@
   function build() {
     const text = clean($('text').value);
     if (kind === 'contract') {
-      const code = $('ccode').value.trim().toUpperCase();
-      const name = clean($('cname').value);
       const contractor = clean($('ccontractor').value);
-      if (!/^[A-Z0-9-]{1,20}$/.test(code)) return { error: 'Шартнома коди: лотин ҳарфи, рақам ёки тире (20 гача).' };
-      if (!name) return { error: 'Шартнома номини киритинг.' };
-      if (!contractor) return { error: 'Пудратчи номини киритинг.' };
-      if (amountValue() === null) return { error: 'Суммани бутун сон билан киритинг.' };
-      return { payload: { kind, code, name, contractor, total: amountValue(), note: text, type: $('ctype').value, due_date: $('cdue').value } };
+      const phone = clean($('cphone').value);
+      if (!contractor) return { error: 'Номини киритинг.' };
+      if (!phone) return { error: 'Телефон рақамини киритинг.' };
+      const items = [];
+      for (const r of itemRows) {
+        const name = clean(r.name.value);
+        const qty = r.qty.value.trim();
+        const price = r.price.value.replace(/\s/g, '');
+        if (!name && !qty && !price) continue;
+        if (!name) return { error: 'Позиция номини киритинг.' };
+        if (parseQ(qty) === null) return { error: `«${name}»: миқдорни киритинг (нолдан катта).` };
+        if (!/^\d+$/.test(price) || Number(price) <= 0) return { error: `«${name}»: нархни бутун сон билан киритинг.` };
+        items.push({ name, unit: r.unit.value, qty, unit_price: Number(price) });
+      }
+      if (!items.length) return { error: 'Камида битта позиция қўшинг.' };
+      return { payload: { kind, type: $('ctype').value, contractor, phone, items, due_date: $('cdue').value, note: text } };
     }
     if (kind === 'delivery') {
       const material = clean($('material').value);
@@ -349,8 +426,13 @@
     }
     if (kind === 'payment') {
       if (!chosen) return { error: 'Шартномани танланг.' };
+      const pname = clean($('pname').value);
+      const pphone = clean($('pphone').value);
+      if (!pname) return { error: 'Кимга тўланганини ёзинг (исм).' };
+      if (!pphone) return { error: 'Қабул қилувчи телефонини киритинг.' };
       if (amountValue() === null) return { error: 'Суммани бутун сон билан киритинг.' };
-      return { payload: { kind, contract: chosen, amount: amountValue(), note: text, date: $('day').value, confirm: $('confirm').checked } };
+      return { payload: { kind, contract: chosen, amount: amountValue(), note: text, date: $('day').value, confirm: $('confirm').checked,
+        payee_name: pname, payee_phone: pphone } };
     }
     if (!chosen) return { error: 'Шартномани танланг.' };
     if (kind === 'report') {
@@ -383,6 +465,7 @@
     hp.set('kind', 'home');
     location.search = hp.toString();
   };
+  if (kind === 'contract') addItemRow();
   check();
 })();
 </script>

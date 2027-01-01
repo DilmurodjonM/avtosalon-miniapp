@@ -35,7 +35,7 @@ const allButtons = (sent) => sent.flatMap((m) => (m.extra.reply_markup?.inline_k
 
 test('parseWebAppData: contract form gets an upper-case code, a whole total and a remark', () => {
   const f = parseWebAppData(JSON.stringify(contractForm()), TODAY);
-  assert.deepEqual(f, { kind: 'contract', code: 'K2', name: 'Офис', contractor: 'ООО Строй', total: 120000000, note: 'Второй этаж', type: 'service', due_date: null });
+  assert.deepEqual(f, { kind: 'contract', code: 'K2', name: 'Офис', contractor: 'ООО Строй', total: 120000000, note: 'Второй этаж', type: 'service', due_date: null, phone: null, items: null });
 });
 
 test('parseWebAppData: contract form refuses a bad code, an empty name, or a fractional total', () => {

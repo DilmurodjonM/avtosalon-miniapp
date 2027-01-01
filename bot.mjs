@@ -50,7 +50,7 @@ const PERMS = {
   accountant: new Set(['contract.propose', 'expense.add', 'view', 'payment.add', 'close.day']),
   foreman: new Set(['act.submit', 'act.confirm', 'view', 'delivery.add']),
   // Controller (Shavkat): may propose a contract; it stays pending until an admin approves it.
-  controller: new Set(['contract.propose', 'view']),
+  controller: new Set(['contract.propose', 'view', 'payment.add']),
 };
 
 function can(role, perm) {
@@ -144,17 +144,41 @@ function parseDeliveryData(d, todayKey) {
 
 // New contract from the Mini App form. Role and approval rules are applied in saveContract, not here.
 function parseContractData(d) {
-  const code = typeof d.code === 'string' ? d.code.trim().toUpperCase() : '';
-  const name = cleanText(d.name, 200);
   const contractor = cleanText(d.contractor, 200);
-  const total = parseAmount(String(d.total ?? ''));
   const note = d.note ? cleanText(d.note, 300) : '';
+  const phone = d.phone ? cleanText(d.phone, 30) : null;
   if (d.type !== undefined && !['service', 'supply'].includes(d.type)) return null;
   const type = d.type === 'supply' ? 'supply' : 'service';
   const due = d.due_date ? String(d.due_date) : '';
   const dueOk = due === '' || (/^\d{4}-\d{2}-\d{2}$/.test(due) && !Number.isNaN(Date.parse(`${due}T00:00:00Z`)));
-  if (!isValidCode(code) || !name || !contractor || total === null || note === null || !dueOk) return null;
-  return { kind: 'contract', code, name, contractor, total, note, type, due_date: due || null };
+  if (!contractor || note === null || phone === undefined || !dueOk) return null;
+  if (Array.isArray(d.items)) {
+    // Itemised: number is automatic, total is the sum of the items.
+    const items = d.items.map(parseItem);
+    if (!items.length || items.some((it) => it === null)) return null;
+    const code = typeof d.code === 'string' && d.code.trim() ? d.code.trim().toUpperCase() : '';
+    if (code && !isValidCode(code)) return null;
+    const name = cleanText(items.map((i) => i.name).join(', '), 200);
+    if (!name) return null;
+    const total = items.reduce((sum, i) => sum + i.amount, 0);
+    return { kind: 'contract', code, name, contractor, total, note, type, due_date: due || null, phone, items };
+  }
+  const code = typeof d.code === 'string' ? d.code.trim().toUpperCase() : '';
+  const name = cleanText(d.name, 200);
+  const total = parseAmount(String(d.total ?? ''));
+  if (!isValidCode(code) || !name || total === null) return null;
+  return { kind: 'contract', code, name, contractor, total, note, type, due_date: due || null, phone, items: null };
+}
+
+// One contract item: name, unit, quantity (up to 3 decimals), unit price (whole UZS). Amount is computed.
+function parseItem(it) {
+  if (!it || typeof it !== 'object') return null;
+  const name = cleanText(it.name, 80);
+  const unit = cleanText(it.unit, 10);
+  const qty = parseQty(it.qty);
+  const price = parseAmount(String(it.unit_price ?? ''));
+  if (!name || !unit || qty === null || price === null) return null;
+  return { name, unit, qty, unit_price: price, amount: Math.round(qty * price) };
 }
 
 function parsePaymentData(d, todayKey) {
@@ -163,8 +187,11 @@ function parsePaymentData(d, todayKey) {
   const amount = parseAmount(String(d.amount ?? ''));
   const note = d.note ? cleanText(d.note, 200) : '';
   const day = checkDay(d.date, todayKey);
+  const payeeName = d.payee_name ? cleanText(d.payee_name, 80) : null;
+  const payeePhone = d.payee_phone ? cleanText(d.payee_phone, 30) : null;
   if ((!supplier && !contract) || amount === null || note === null || day === null) return null;
-  return { kind: 'payment', contract, supplier, amount, note, date: day, confirm: d.confirm === true };
+  return { kind: 'payment', contract, supplier, amount, note, date: day, confirm: d.confirm === true,
+    payee_name: payeeName, payee_phone: payeePhone };
 }
 
 // todayKey: "YYYY-MM-DD" in the business time zone (used for default and limit of entry dates).
@@ -333,6 +360,24 @@ CREATE TABLE IF NOT EXISTS contract_lines (
   created_day TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+-- Item names saved once and offered again in dropdowns.
+CREATE TABLE IF NOT EXISTS catalog_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  kind TEXT NOT NULL,
+  unit TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+-- Items of a contract with agreed unit price. Amount = qty x unit price.
+CREATE TABLE IF NOT EXISTS contract_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contract_id INTEGER NOT NULL REFERENCES contracts(id),
+  name TEXT NOT NULL,
+  unit TEXT NOT NULL,
+  qty REAL NOT NULL,
+  unit_price INTEGER NOT NULL,
+  amount INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at TEXT NOT NULL,
@@ -362,6 +407,10 @@ function openStore(file) {
   if (!contractCols.includes('due_date')) db.exec('ALTER TABLE contracts ADD COLUMN due_date TEXT');
   const spCols = db.prepare('PRAGMA table_info(supplier_payments)').all().map((c) => c.name);
   if (!spCols.includes('contract_id')) db.exec('ALTER TABLE supplier_payments ADD COLUMN contract_id INTEGER');
+  if (!spCols.includes('payee_name')) db.exec('ALTER TABLE supplier_payments ADD COLUMN payee_name TEXT');
+  if (!spCols.includes('payee_phone')) db.exec('ALTER TABLE supplier_payments ADD COLUMN payee_phone TEXT');
+  if (!contractCols.includes('phone')) db.exec('ALTER TABLE contracts ADD COLUMN phone TEXT');
+  if (!contractCols.includes('doc_date')) db.exec('ALTER TABLE contracts ADD COLUMN doc_date TEXT');
   const actCols = db.prepare('PRAGMA table_info(acts)').all().map((c) => c.name);
   if (!actCols.includes('paid_by')) db.exec('ALTER TABLE acts ADD COLUMN paid_by INTEGER');
   if (!actCols.includes('paid_at')) db.exec('ALTER TABLE acts ADD COLUMN paid_at TEXT');
@@ -372,11 +421,28 @@ function openStore(file) {
   const q = (sql) => db.prepare(sql);
 
   return {
-    createContract({ code, name, contractor, total, status = 'active', created_by = null, note = '', type = 'service', supplier_id = null, due_date = null }) {
-      const r = q(`INSERT INTO contracts (code,name,contractor,total,status,created_by,note,created_at,type,supplier_id,due_date)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(code, name, contractor, total, status, created_by, note, now(), type, supplier_id, due_date);
+    createContract({ code, name, contractor, total, status = 'active', created_by = null, note = '', type = 'service',
+      supplier_id = null, due_date = null, phone = null, doc_date = null }) {
+      const r = q(`INSERT INTO contracts (code,name,contractor,total,status,created_by,note,created_at,type,supplier_id,due_date,phone,doc_date)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(code, name, contractor, total, status, created_by, note, now(), type, supplier_id, due_date, phone, doc_date);
       return Number(r.lastInsertRowid);
+    },
+    countContracts(type) {
+      return q('SELECT COUNT(*) AS n FROM contracts WHERE type=?').get(type).n;
+    },
+    insertContractItems(contractId, items) {
+      const ins = q('INSERT INTO contract_items (contract_id,name,unit,qty,unit_price,amount) VALUES (?,?,?,?,?,?)');
+      for (const it of items) ins.run(contractId, it.name, it.unit, it.qty, it.unit_price, it.amount);
+    },
+    contractItems(contractId) {
+      return q('SELECT * FROM contract_items WHERE contract_id=? ORDER BY id').all(contractId);
+    },
+    rememberItem(name, kind, unit) {
+      q('INSERT OR IGNORE INTO catalog_items (name,kind,unit,created_at) VALUES (?,?,?,?)').run(name, kind, unit, now());
+    },
+    listCatalogNames() {
+      return q('SELECT name FROM catalog_items ORDER BY name').all().map((r) => r.name);
     },
     setContractStatus(id, status) {
       return q('UPDATE contracts SET status=? WHERE id=? AND status=?').run(status, id, 'pending').changes;
@@ -572,9 +638,10 @@ function openStore(file) {
       return q('SELECT * FROM supplier_payments WHERE supplier_id=? AND paid_on=? AND amount=?').all(supplierId, day, amount);
     },
     insertSupplierPayment(row) {
-      return Number(q(`INSERT INTO supplier_payments (supplier_id,amount,note,paid_on,duplicate_ok,created_by,created_at,contract_id)
-                       VALUES (?,?,?,?,?,?,?,?)`)
-        .run(row.supplier_id, row.amount, row.note, row.paid_on, row.duplicate_ok, row.created_by, now(), row.contract_id ?? null).lastInsertRowid);
+      return Number(q(`INSERT INTO supplier_payments (supplier_id,amount,note,paid_on,duplicate_ok,created_by,created_at,contract_id,payee_name,payee_phone)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)`)
+        .run(row.supplier_id, row.amount, row.note, row.paid_on, row.duplicate_ok, row.created_by, now(),
+          row.contract_id ?? null, row.payee_name ?? null, row.payee_phone ?? null).lastInsertRowid);
     },
     paymentsOn(day) {
       return q(`SELECT p.*, s.name AS supplier, c.code AS contract_code FROM supplier_payments p
@@ -1034,6 +1101,9 @@ async function savePayment(deps, msg, role, f) {
     if (!contract || contract.type !== 'supply') {
       return reply('Оплата поставщику привязывается к договору на поставку материалов. Выберите договор.');
     }
+    if (!f.payee_name || !f.payee_phone) {
+      return reply('Укажите, кому оплачено: имя получателя и телефон. Иногда деньги получает представитель поставщика.');
+    }
     const csup = db.findSupplierById(contract.supplier_id);
     const owedC = db.contractReceived(contract.id) - db.contractPaidToSupplier(contract.id);
     const warns = [];
@@ -1045,11 +1115,12 @@ async function savePayment(deps, msg, role, f) {
     }
     const pid = db.insertSupplierPayment({
       supplier_id: csup.id, contract_id: contract.id, amount: f.amount, note: f.note, paid_on: f.date,
-      duplicate_ok: warns.length ? 1 : 0, created_by: msg.from.id,
+      duplicate_ok: warns.length ? 1 : 0, created_by: msg.from.id, payee_name: f.payee_name, payee_phone: f.payee_phone,
     });
     db.audit(msg.from.id, 'payment.add', `${receiptNo(pid)} ${contract.code} ${csup.name} ${f.amount}`);
     return reply(`Оплата ${receiptNo(pid)} по ${contract.code} записана: ${money(f.amount, cur)} → ${csup.name}.\n` +
-      `Квитанцию подпишет поставщик. Долг по договору после оплаты: ${money(owedC - f.amount, cur)}.`);
+      `Получил: ${f.payee_name}, тел. ${f.payee_phone}. Квитанцию подпишет получатель.\n` +
+      `Долг по договору после оплаты: ${money(owedC - f.amount, cur)}.`);
   }
 
   const sup = db.findSupplier(f.supplier);
@@ -1164,21 +1235,55 @@ const CONTRACT_STEPS = [
   { key: 'total', ask: 'Введите сумму договора в UZS (целое число, например 500000000):' },
 ];
 
+// Contract text for signature: number, date, parties, items with prices, total, payment term, signature lines.
+function contractDocument(c, items, cur) {
+  const title = c.type === 'supply' ? 'Договор поставки материалов' : 'Договор оказания услуг';
+  const party = c.type === 'supply' ? 'Поставщик' : 'Подрядчик';
+  const lines = [`${title} № ${c.code}`, `Дата: ${c.doc_date ?? '—'}`, '', `${party}: ${c.contractor}`];
+  if (c.phone) lines.push(`Телефон: ${c.phone}`);
+  if (items.length) {
+    lines.push('', 'Позиции:');
+    items.forEach((it, i) => lines.push(`${i + 1}. ${it.name}: ${it.qty} ${it.unit} × ${money(it.unit_price, cur)} = ${money(it.amount, cur)}`));
+  }
+  lines.push('', `Итого: ${money(c.total, cur)}`);
+  if (c.due_date) lines.push(`Срок оплаты (устная договорённость): ${c.due_date}, отсрочка 15 дней`);
+  if (c.note) lines.push(`Примечание: ${c.note}`);
+  lines.push('', 'Подпись заказчика: ____________        Подпись исполнителя: ____________');
+  return lines.join('\n');
+}
+
+// Next automatic contract number: SUP-0001 for supply, SRV-0001 for services.
+function nextContractCode(db, type) {
+  const prefix = type === 'supply' ? 'SUP' : 'SRV';
+  let n = db.countContracts(type) + 1;
+  while (db.getContract(`${prefix}-${String(n).padStart(4, '0')}`)) n += 1;
+  return `${prefix}-${String(n).padStart(4, '0')}`;
+}
+
 // Shared by the /contract command and the button flow, so the rules stay in one place.
 // Admin contracts are active at once. Any other role's contract is pending until an admin approves it.
 async function saveContract(deps, chatId, userId, role, p) {
   const reply = (t, extra) => deps.tg.sendMessage(chatId, t, extra);
   if (!can(role, 'contract.propose')) return reply('Договоры создаёт только администратор или контролёр.');
+  const type = p.type ?? 'service';
+  if (!p.code) p.code = nextContractCode(deps.db, type);
   if (deps.db.getContract(p.code)) return reply(`Договор ${p.code} уже существует.`);
   const isAdmin = can(role, 'contract.create');
   const status = isAdmin ? 'active' : 'pending';
-  const supplier_id = p.type === 'supply'
+  const supplier_id = type === 'supply'
     ? (deps.db.findSupplier(p.contractor)?.id ?? deps.db.insertSupplier(p.contractor))
     : null;
-  const id = deps.db.createContract({ ...p, status, created_by: userId, supplier_id });
+  const doc_date = localDayKey(new Date(), deps.cfg.timeZone);
+  const id = deps.db.createContract({ ...p, type, status, created_by: userId, supplier_id, phone: p.phone ?? null, doc_date });
+  if (p.items) {
+    deps.db.insertContractItems(id, p.items);
+    for (const it of p.items) deps.db.rememberItem(it.name, type === 'supply' ? 'material' : 'service', it.unit);
+  }
   deps.db.audit(userId, 'contract.create', `${p.code} ${p.total} ${status}`);
   const cur = deps.cfg.currency;
-  if (isAdmin) return reply(`Договор ${p.code} создан (#${id}). Бюджет ${money(p.total, cur)}.`);
+  const c = deps.db.getContract(p.code);
+  const doc = contractDocument(c, deps.db.contractItems(id), cur);
+  if (isAdmin) return reply(`Договор ${p.code} создан (#${id}).\n\n${doc}`);
 
   const text = `Новый договор #${id} ждёт утверждения\n${p.code} ${p.name}\nПодрядчик: ${p.contractor}\n` +
     `Сумма: ${money(p.total, cur)}`;
@@ -1189,7 +1294,7 @@ async function saveContract(deps, chatId, userId, role, p) {
   for (const aid of adminIds(deps.cfg)) {
     deps.tg.sendMessage(aid, text, extra).catch((e) => console.error('notify approver failed', aid, e.message));
   }
-  return reply(`Договор ${p.code} отправлен на утверждение. До утверждения по нему нельзя вносить акты и расходы.`);
+  return reply(`Договор ${p.code} отправлен на утверждение. До утверждения по нему нельзя вносить акты и расходы.\n\n${doc}`);
 }
 
 async function contractFlowStep(deps, chatId, userId, role, text) {
@@ -1259,10 +1364,13 @@ function menuKeyboard(role, deps, allContracts) {
   if (base && kinds.length) {
     rows.push([appBtn('Бош саҳифа', 'home', 'primary', {
       k: kinds.join(','), c: contractParam, r: reportParam, sv: serviceParam, sp: supplyParam,
+      ci: listParam(deps.db.listCatalogNames()),
       s: listParam(deps.db.listSupplierNames()), m: listParam(deps.db.listMaterialNames()),
     })]);
   }
-  if (base && can(role, 'contract.propose')) rows.push([appBtn('Янги шартнома', 'contract', 'primary')]);
+  if (base && can(role, 'contract.propose')) {
+    rows.push([appBtn('Янги шартнома', 'contract', 'primary', { ci: listParam(deps.db.listCatalogNames()) })]);
+  }
   if (base && can(role, 'act.submit')) rows.push([appBtn('Новый акт', 'act', 'primary', { sv: serviceParam })]);
   if (base && can(role, 'act.submit')) rows.push([appBtn('Отчёт за день', 'report', 'success', { c: reportParam })]);
   if (base && can(role, 'delivery.add')) {
