@@ -61,7 +61,7 @@ test('receiving by lot: one note, several items, prices from the contract, total
   const rows = deps.db.deliveriesOn(TODAY);
   assert.equal(rows.length, 2, 'one row per item, same note');
   assert.deepEqual(rows.map((r) => r.amount), [8000000, 18000000]);
-  assert.match(last(), /Накладная 0457 записана по SUP-0001[\s\S]*Итого по накладной: 26,000,000 UZS/);
+  assert.match(last(), /Накладная 0457 записана \d{2}\.\d{2}\.\d{4} \d{2}:\d{2} по SUP-0001[\s\S]*Итого по накладной: 26,000,000 UZS/);
   assert.match(last(), /Долг поставщику: 26,000,000 UZS/);
 });
 
@@ -224,4 +224,19 @@ test('an act line with no unit or price is refused for a no-contract team', asyn
   const { deps, last } = setup();
   await webApp(deps, FOREMAN, { kind: 'act', provider: { name: 'Бригада Анвар', phone: '+998935551122' }, text: '', lines: [{ item: 'Стяжка', qty: '1' }] });
   assert.equal(deps.db.getAct(1), null);
+});
+
+test('every act, approval and payment message carries a date and time', async () => {
+  const { deps, sent, last } = setup();
+  const T = /\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}/;
+  await webApp(deps, FOREMAN, { kind: 'act', provider: { name: 'Бригада Анвар', phone: '+998935551122' }, text: '', lines: [{ item: 'Стяжка', unit: 'м²', qty: '1', unit_price: 1000 }] });
+  assert.match(last(), new RegExp(`создан ${T.source}`));
+  await press(deps, FOREMAN, 'act:confirm:1');
+  assert.match(sent.at(-1).text, T);
+  await press(deps, ADMIN, 'act:approve:1');
+  assert.match(sent.at(-1).text, new RegExp(`утверждён ${T.source}`));
+  await press(deps, ACCOUNTANT, 'pay:pay:1');
+  await text(deps, ACCOUNTANT, 'Бригадир Анвар, +998935551122');
+  assert.match(sent.at(-1).text, new RegExp(`Оплата .* ${T.source}|${T.source}`));
+  assert.ok(deps.db.getAct(1).confirmed_at && deps.db.getAct(1).decided_at && deps.db.getAct(1).paid_at, 'times stored for each approval');
 });

@@ -115,7 +115,7 @@ test('accountant pays a supplier and gets a receipt number; the debt goes down',
   const { deps, last } = setup();
   await webApp(deps, 3, delivery());
   await webApp(deps, 2, { kind: 'payment', contract: 'S1', amount: 3000000, note: 'аванс 1', payee_name: 'Алишер', payee_phone: '+998901234567' });
-  assert.match(last(), /Оплата R-0001 по S1 записана/);
+  assert.match(last(), /Оплата R-0001 \d{2}\.\d{2}\.\d{4} \d{2}:\d{2} по S1 записана/);
   assert.match(last(), /Долг по договору после оплаты: 6,000,000 UZS/);
   assert.equal(receiptNo(1), 'R-0001');
 });

@@ -301,6 +301,17 @@ function parseWebAppData(raw, todayKey = '1970-01-01') {
   return { kind, code, amount, text };
 }
 
+// Every document and approval carries a date and time (DD.MM.YYYY HH:MM, local time).
+const DOC_TZ = () => process.env.TIME_ZONE || 'Asia/Tashkent';
+function stampIso(iso, tz = DOC_TZ()) {
+  const d = iso ? new Date(iso) : new Date();
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: tz, day: '2-digit', month: '2-digit', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(d);
+  const g = (t) => parts.find((p) => p.type === t).value;
+  return `${g('day')}.${g('month')}.${g('year')} ${g('hour')}:${g('minute')}`;
+}
+const stampAt = (deps) => stampIso(new Date().toISOString(), deps.cfg.timeZone);
+
 function checkBudget(total, spent, amount) {
   const remaining = total - spent;
   return { ok: amount <= remaining, remaining };
@@ -1217,7 +1228,7 @@ async function saveDelivery(deps, msg, role, f) {
   });
   db.audit(msg.from.id, 'delivery.add', `#${id} ${contract.code} ${f.supplier} ${f.note_no} ${f.amount}`);
   const bal = db.supplierBalances().find((s) => s.id === supplierId);
-  return reply(`Поставка #${id} записана по ${contract.code}.\n${f.supplier}, накладная ${f.note_no}\n` +
+  return reply(`Поставка #${id} записана ${stampAt(deps)} по ${contract.code}.\n${f.supplier}, накладная ${f.note_no}\n` +
     `${f.material}: ${f.qty} ${f.unit} на ${money(f.amount, cur)}\n` +
     `Долг поставщику: ${money(bal.received - bal.paid, cur)}${extraText}`);
 }
@@ -1260,8 +1271,8 @@ async function completeActPayment(deps, chatId, userId, role, actId, payText) {
   });
   db.audit(userId, 'act.pay', `#${actId} payment #${payId} to ${payeeName}`);
   const status = await syncPayment(deps, payId);
-  await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contract.code} оплачен. МойСклад: ${status}.`).catch(() => {});
-  return reply(`Акт #${actId} по ${contract.code} оплачен: ${money(act.amount, deps.cfg.currency)}.\n` +
+  await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contract.code} оплачен ${stampAt(deps)}. МойСклад: ${status}.`).catch(() => {});
+  return reply(`Акт #${actId} по ${contract.code} оплачен ${stampAt(deps)}: ${money(act.amount, deps.cfg.currency)}.\n` +
     `Получил: ${payeeName}, тел. ${payeePhone}. МойСклад: ${status}.`);
 }
 
@@ -1305,7 +1316,7 @@ async function saveReceiptLot(deps, msg, role, f) {
   const total = rows.reduce((sum, r) => sum + r.amount, 0);
   db.audit(msg.from.id, 'receipt.lot', `${contract.code} ${f.note_no} ${rows.length} items ${total}`);
   const bal = db.supplierBalances().find((x) => x.id === supplier.id);
-  return reply(`Накладная ${f.note_no} записана по ${contract.code} (${supplier.name}), позиций: ${rows.length}.\n` +
+  return reply(`Накладная ${f.note_no} записана ${stampAt(deps)} по ${contract.code} (${supplier.name}), позиций: ${rows.length}. Строки: ${rows.map((r) => '#' + r.id).join(', ')}.\n` +
     rows.map((r) => `• ${r.name}: ${fmtQty(r.qty)} ${r.unit} × ${money(r.price, cur)} = ${money(r.amount, cur)}`).join('\n') +
     `\nИтого по накладной: ${money(total, cur)}\nДолг поставщику: ${money(bal.received - bal.paid, cur)}` +
     '');
@@ -1335,7 +1346,7 @@ async function saveNoContractAct(deps, msg, role, f) {
   db.insertActLines(id, lines.map((l) => ({ contract_item_id: null, ...l })));
   db.audit(msg.from.id, 'act.submit', `#${id} ${c.code} (без договора) ${amount} ${lines.length} lines`);
   await notifyForemenOfAct(deps, db.getAct(id), c);
-  return reply(`Акт #${id} без договора (${f.provider.name}) на ${money(amount, cur)} (${lines.length} поз.) создан. ` +
+  return reply(`Акт #${id} без договора (${f.provider.name}) ${c.code} на ${money(amount, cur)} (${lines.length} поз.) создан ${stampAt(deps)}. ` +
     'Прораб подтверждает выполнение, администратор утверждает. Оплата возможна только после обоих подтверждений.');
 }
 
@@ -1368,7 +1379,7 @@ async function saveActLines(deps, msg, role, f) {
   await notifyForemenOfAct(deps, db.getAct(id), c);
   const budget = checkBudget(c.total, db.spent(c.id), amount);
   const warn = budget.ok ? '' : '\nВнимание: сумма больше остатка бюджета. Сначала администратор должен повысить бюджет.';
-  return reply(`Акт #${id} по ${c.code} на ${money(amount, cur)} (${lines.length} поз.) создан. Прораб должен подтвердить выполнение, потом акт уйдёт администратору.${warn}`);
+  return reply(`Акт #${id} по ${c.code} на ${money(amount, cur)} (${lines.length} поз.) создан ${stampAt(deps)}. Прораб должен подтвердить выполнение, потом акт уйдёт администратору.${warn}`);
 }
 
 // Payment to a supplier. Gets a receipt number. Warns if it is over the debt or a possible duplicate.
@@ -1409,7 +1420,7 @@ async function savePayment(deps, msg, role, f) {
       duplicate_ok: warns.length ? 1 : 0, created_by: msg.from.id, payee_name: f.payee_name, payee_phone: f.payee_phone,
     });
     db.audit(msg.from.id, 'payment.add', `${receiptNo(pid)} ${contract.code} ${csup.name} ${f.amount}`);
-    return reply(`Оплата ${receiptNo(pid)} по ${contract.code} записана: ${money(f.amount, cur)} → ${csup.name}.\n` +
+    return reply(`Оплата ${receiptNo(pid)} ${stampAt(deps)} по ${contract.code} записана: ${money(f.amount, cur)} → ${csup.name}.\n` +
       `Получил: ${f.payee_name}, тел. ${f.payee_phone}. Квитанцию подпишет получатель.\n` +
       `Долг по договору после оплаты: ${money(owedC - f.amount, cur)}.`);
   }
@@ -1507,7 +1518,7 @@ const CONTRACT_STEPS = [
 function contractDocument(c, items, cur) {
   const title = c.type === 'supply' ? 'Договор поставки материалов' : 'Договор оказания услуг';
   const party = c.type === 'supply' ? 'Поставщик' : 'Подрядчик';
-  const lines = [`${title} № ${c.code}`, `Дата: ${c.doc_date ?? '—'}`, '', `${party}: ${c.contractor}`];
+  const lines = [`${title} № ${c.code}`, `Дата: ${c.doc_date ?? '—'} ${c.created_at ? stampIso(c.created_at) : ''}`.trimEnd(), '', `${party}: ${c.contractor}`];
   if (c.phone) lines.push(`Телефон: ${c.phone}`);
   if (items.length) {
     lines.push('', 'Позиции:');
@@ -1552,7 +1563,7 @@ async function saveContract(deps, chatId, userId, role, p) {
   const cur = deps.cfg.currency;
   const c = deps.db.getContract(p.code);
   const doc = contractDocument(c, deps.db.contractItems(id), cur);
-  if (isAdmin) return reply(`Договор ${p.code} создан (#${id}).\n\n${doc}`);
+  if (isAdmin) return reply(`Договор ${p.code} создан ${stampAt(deps)} (#${id}).\n\n${doc}`);
 
   const text = `Новый договор #${id} ждёт утверждения\n${p.code} ${p.name}\nПодрядчик: ${p.contractor}\n` +
     `Сумма: ${money(p.total, cur)}`;
@@ -1791,7 +1802,7 @@ async function handleUpdate(update, deps) {
       await notifyForemenOfAct(deps, db.getAct(id), c);
       const budget = checkBudget(c.total, db.spent(c.id), p.amount);
       const warn = budget.ok ? '' : `\nВнимание: сумма больше остатка бюджета. Сначала администратор должен повысить бюджет.`;
-      return reply(`Акт #${id} по ${c.code} создан. Прораб должен подтвердить выполнение, потом акт уйдёт администратору.${warn}`);
+      return reply(`Акт #${id} по ${c.code} создан ${stampAt(deps)}. Прораб должен подтвердить выполнение, потом акт уйдёт администратору.${warn}`);
     }
 
     case 'expense': {
@@ -1810,7 +1821,7 @@ async function handleUpdate(update, deps) {
       });
       db.audit(msg.from.id, 'expense.add', `#${payId} ${c.code} ${p.amount}`);
       const status = await syncPayment(deps, payId);
-      return reply(`Расход #${payId} записан: ${money(p.amount, cur)} по ${c.code}. МойСклад: ${status}.`);
+      return reply(`Расход #${payId} записан ${stampAt(deps)}: ${money(p.amount, cur)} по ${c.code}. МойСклад: ${status}.`);
     }
 
     case 'dashboard':
@@ -1860,7 +1871,7 @@ async function handleCallback(cb, deps) {
     deps.db.audit(cb.from.id, `contract.${action}`, `#${id} ${c.code}`);
     const verb = newStatus === 'active' ? 'утверждён' : 'отклонён';
     if (c.created_by) {
-      await deps.tg.sendMessage(c.created_by, `Договор ${c.code} ${verb}.`).catch(() => {});
+      await deps.tg.sendMessage(c.created_by, `Договор ${c.code} ${verb} ${stampAt(deps)}.`).catch(() => {});
     }
     return answer(`Договор ${c.code} ${verb}`);
   }
@@ -1924,7 +1935,7 @@ async function handleCallback(cb, deps) {
     deps.db.audit(cb.from.id, 'act.confirm', `#${actId}`);
     const contractC = deps.db.getContractById(act.contract_id);
     await notifyAdminsOfAct(deps, deps.db.getAct(actId), contractC);
-    await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contractC.code} подтверждён прорабом. Отправлен администратору.`).catch(() => {});
+    await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contractC.code} подтверждён прорабом ${stampAt(deps)}. Отправлен администратору.`).catch(() => {});
     return answer('Подтверждено');
   }
 
@@ -1937,7 +1948,7 @@ async function handleCallback(cb, deps) {
   if (action === 'reject') {
     deps.db.decideAct(actId, 'rejected', cb.from.id);
     deps.db.audit(cb.from.id, 'act.reject', `#${actId}`);
-    await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contract.code} отклонён.`).catch(() => {});
+    await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contract.code} отклонён ${stampAt(deps)}.`).catch(() => {});
     return answer('Отклонено');
   }
 
@@ -1949,7 +1960,7 @@ async function handleCallback(cb, deps) {
     }
     deps.db.decideAct(actId, 'approved', cb.from.id);
     deps.db.audit(cb.from.id, 'act.approve', `#${actId}`);
-    const msg = `Акт #${actId} по ${contract.code} (${money(act.amount, cur)}) утверждён. Ожидает оплаты бухгалтера.`;
+    const msg = `Акт #${actId} по ${contract.code} (${money(act.amount, cur)}) утверждён ${stampAt(deps)}. Ожидает оплаты бухгалтера.`;
     await deps.tg.sendMessage(act.submitted_by, msg).catch(() => {});
     for (const id of holdersOf(deps.cfg, 'payment.add')) deps.tg.sendMessage(id, msg).catch(() => {});
     return answer('Утверждено. Ждёт оплаты бухгалтера.');
