@@ -6,29 +6,39 @@
 <title>Avtosalon</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-  :root { --bg: var(--tg-theme-bg-color, #ffffff); --fg: var(--tg-theme-text-color, #111); --hint: var(--tg-theme-hint-color, #777);
-          --btn: var(--tg-theme-button-color, #2481cc); --btn-fg: var(--tg-theme-button-text-color, #fff);
-          --card: var(--tg-theme-secondary-bg-color, #f1f1f1); }
+  :root {
+    --bg: #f4f5f7;          /* soft gray page */
+    --fg: #1b2a41;          /* deep navy text */
+    --hint: #6b7280;        /* muted gray hints */
+    --card: #ffffff;        /* white cards and options */
+    --line: #d9dde4;        /* thin borders */
+    --gold: #b8912f;        /* main button */
+    --gold-hi: #d4ad4a;     /* selected option border */
+    --gold-fg: #ffffff;
+    --ok: #2e7d5b;          /* approve / success */
+    --bad: #b3261e;         /* reject / error */
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 16px; font: 16px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
-  h1 { font-size: 20px; margin: 0 0 4px; }
+  body { margin: 0; padding: 18px 16px 24px; font: 16px/1.45 -apple-system, 'Segoe UI', Roboto, system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  h1 { font-size: 21px; font-weight: 700; letter-spacing: .01em; margin: 0 0 4px; color: var(--fg); }
   .sub { color: var(--hint); margin: 0 0 16px; font-size: 14px; }
-  .label { font-weight: 600; margin: 18px 0 8px; }
+  .label { font-weight: 600; font-size: 14px; margin: 20px 0 8px; color: var(--fg); }
   .contracts { display: grid; gap: 8px; }
   .opt { display: block; width: 100%; text-align: left; padding: 12px; border-radius: 10px; border: 2px solid transparent;
-         background: var(--card); color: var(--fg); font: inherit; }
+         background: var(--card); color: var(--fg); font: inherit; box-shadow: 0 1px 2px rgba(27,42,65,.06); }
   .opt small { display: block; color: var(--hint); }
-  .opt.on { border-color: var(--btn); }
-  input, textarea { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid var(--hint); background: var(--bg);
+  .opt.on { border-color: var(--gold-hi); background: #fdf8ec; }
+  input, textarea { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--card);
                     color: var(--fg); font: inherit; }
+  input:focus, textarea:focus { outline: none; border-color: var(--gold); box-shadow: 0 0 0 3px rgba(184,145,47,.18); }
   textarea { min-height: 88px; resize: vertical; }
   .quick { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-  .quick button { padding: 6px 10px; border-radius: 16px; border: 1px solid var(--hint); background: none; color: var(--fg); font: inherit; font-size: 14px; }
+  .quick button { padding: 6px 11px; border-radius: 16px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; font-size: 14px; }
   .actions { display: grid; gap: 8px; margin-top: 22px; }
-  .primary { padding: 14px; border: 0; border-radius: 10px; background: var(--btn); color: var(--btn-fg); font: inherit; font-weight: 600; }
-  .secondary { padding: 12px; border: 0; border-radius: 10px; background: var(--card); color: var(--fg); font: inherit; }
+  .primary { padding: 14px; border: 0; border-radius: 12px; background: var(--gold); color: var(--gold-fg); font: inherit; font-weight: 600; letter-spacing: .02em; }
+  .secondary { padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--fg); font: inherit; }
   .primary:disabled { opacity: .5; }
-  .err { color: #d33; min-height: 20px; margin-top: 10px; font-size: 14px; }
+  .err { color: var(--bad); min-height: 20px; margin-top: 10px; font-size: 14px; }
   .empty { color: var(--hint); }
 </style>
 </head>
@@ -40,8 +50,15 @@
 <div class="contracts" id="contracts"></div>
 <p class="empty" id="noContracts" hidden>Договоров пока нет. Попросите администратора добавить их.</p>
 
+<div id="workersBlock" hidden>
+<div class="label">Людей на объекте сегодня</div>
+<input id="workers" inputmode="numeric" autocomplete="off" placeholder="например, 12">
+</div>
+
+<div id="amountBlock">
 <div class="label">Сумма (<span id="cur">UZS</span>)</div>
 <input id="amount" inputmode="numeric" autocomplete="off" placeholder="например, 400 000">
+</div>
 
 <div class="label" id="descLabel">Описание</div>
 <textarea id="text" maxlength="300" placeholder="например, бетон для колонн, ось B"></textarea>
@@ -59,24 +76,32 @@
   if (tg) { tg.ready(); tg.expand(); }
 
   const params = new URLSearchParams(location.search);
-  const kind = params.get('kind') === 'expense' ? 'expense' : 'act';
+  const kind = ['expense', 'report'].includes(params.get('kind')) ? params.get('kind') : 'act';
   const contracts = (params.get('c') || '').split(';').filter(Boolean).map(s => {
     const i = s.indexOf('|');
     return { code: s.slice(0, i), name: s.slice(i + 1) };
   });
   const quickTexts = kind === 'act'
     ? ['Бетон', 'Кладка', 'Арматура', 'Электрика', 'Сантехника', 'Отделка']
-    : ['Кабель', 'Топливо', 'Инструмент', 'Доставка', 'Материалы'];
+    : kind === 'expense' ? ['Кабель', 'Топливо', 'Инструмент', 'Доставка', 'Материалы'] : [];
 
   let chosen = null;
   const $ = id => document.getElementById(id);
   const fmt = n => n.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
 
-  $('title').textContent = kind === 'act' ? 'Новый акт' : 'Новый расход';
-  $('descLabel').textContent = kind === 'act' ? 'Какая работа выполнена' : 'На что оплата';
+  const titles = { act: 'Новый акт', expense: 'Новый расход', report: 'Отчёт за день' };
+  $('title').textContent = titles[kind];
+  $('descLabel').textContent = kind === 'act' ? 'Какая работа выполнена'
+    : kind === 'report' ? 'Что сделано сегодня' : 'На что оплата';
   $('sub').textContent = kind === 'act'
     ? 'Выберите договор, введите сумму и опишите работу. Администратор утвердит акт.'
+    : kind === 'report' ? 'Выберите объект, укажите людей и коротко опишите, что сделано сегодня.'
     : 'Выберите договор, введите сумму и на что была оплата.';
+  if (kind === 'report') {
+    $('amountBlock').hidden = true;
+    $('workersBlock').hidden = false;
+    $('quick').hidden = true;
+  }
   if (!contracts.length) $('noContracts').hidden = false;
 
   contracts.forEach(c => {
@@ -103,6 +128,10 @@
     $('quick').appendChild(b);
   });
 
+  $('workers').addEventListener('input', () => {
+    $('workers').value = $('workers').value.replace(/\D/g, '').slice(0, 3);
+    check();
+  });
   $('amount').addEventListener('input', () => {
     const digits = $('amount').value.replace(/\D/g, '');
     $('amount').value = digits ? fmt(digits) : '';
@@ -115,24 +144,40 @@
     return Number.isSafeInteger(n) && n > 0 ? n : null;
   }
 
+  function workersValue() {
+    const v = $('workers').value.trim();
+    if (!/^\d{1,3}$/.test(v)) return null;
+    return Number(v);
+  }
+
   function check() {
-    $('send').disabled = !(chosen && amountValue() && $('text').value.trim());
+    const ok = kind === 'report' ? workersValue() !== null : amountValue() !== null;
+    $('send').disabled = !(chosen && ok && $('text').value.trim());
   }
 
   $('send').onclick = () => {
     $('err').textContent = '';
     const text = $('text').value.replace(/\s+/g, ' ').trim();
-    const amount = amountValue();
     if (!chosen) return ($('err').textContent = 'Выберите договор.');
+    if (kind === 'report') {
+      const workers = workersValue();
+      if (workers === null) return ($('err').textContent = 'Укажите число людей (0–999).');
+      if (!text) return ($('err').textContent = 'Напишите, что сделано сегодня.');
+      return send(JSON.stringify({ kind, code: chosen, workers, text }));
+    }
+    const amount = amountValue();
     if (!amount) return ($('err').textContent = 'Введите сумму целым числом.');
     if (!text) return ($('err').textContent = 'Напишите короткое описание.');
-    const payload = JSON.stringify({ kind, code: chosen, amount, text });
+    send(JSON.stringify({ kind, code: chosen, amount, text }));
+  };
+
+  function send(payload) {
     if (tg && tg.sendData) {
       tg.sendData(payload); // Telegram закроет форму, а бот запишет данные.
     } else {
       $('err').textContent = 'Откройте эту форму из Telegram-бота, чтобы отправить.';
     }
-  };
+  }
   $('cancel').onclick = () => (tg ? tg.close() : history.back());
 })();
 </script>
