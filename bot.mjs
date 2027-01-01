@@ -607,6 +607,9 @@ function openStore(file) {
     getContractById(id) {
       return q('SELECT * FROM contracts WHERE id=?').get(id) ?? null;
     },
+    counterpartyPhones() {
+      return q(`SELECT contractor, phone FROM contracts WHERE phone IS NOT NULL AND phone <> '' ORDER BY id`).all();
+    },
     countNoContracts() {
       return q('SELECT COUNT(*) AS n FROM contracts WHERE no_contract=1').get().n;
     },
@@ -1348,12 +1351,16 @@ async function saveNoContractAct(deps, msg, role, f) {
   const reply = (text) => deps.tg.sendMessage(chat, text);
   const { db, cfg } = deps;
   const cur = cfg.currency;
-  let c = db.findNoContract(f.provider.name);
+  const matched = findCounterparty(db, f.provider.phone);
+  const name = matched ? matched.contractor : f.provider.name;
+  const matchNote = matched && matched.contractor !== f.provider.name
+    ? ` Телефон уже есть у контрагента «${matched.contractor}», использован он.` : '';
+  let c = db.findNoContract(name);
   if (!c) {
     const n = db.countNoContracts() + 1;
     const code = `NC-${String(n).padStart(4, '0')}`;
     const id = db.createContract({
-      code, name: 'Без договора', contractor: f.provider.name, total: 0, status: 'active', created_by: msg.from.id,
+      code, name: 'Без договора', contractor: name, total: 0, status: 'active', created_by: msg.from.id,
       note: 'Без договора', type: 'service', phone: f.provider.phone, doc_date: localDayKey(new Date(), cfg.timeZone),
       no_contract: 1, id_no: f.provider.id_no, inn: f.provider.inn,
     });
@@ -1366,7 +1373,7 @@ async function saveNoContractAct(deps, msg, role, f) {
   db.insertActLines(id, lines.map((l) => ({ contract_item_id: null, ...l })));
   db.audit(msg.from.id, 'act.submit', `#${id} ${c.code} (без договора) ${amount} ${lines.length} lines`);
   await notifyForemenOfAct(deps, db.getAct(id), c);
-  return reply(`Акт #${id} без договора (${f.provider.name}) ${c.code} на ${money(amount, cur)} (${lines.length} поз.) создан ${stampAt(deps)}. ` +
+  return reply(`Акт #${id} без договора (${name}) ${c.code} на ${money(amount, cur)} (${lines.length} поз.) создан ${stampAt(deps)}.${matchNote} ` +
     'Прораб подтверждает выполнение, администратор утверждает. Оплата возможна только после обоих подтверждений.');
 }
 
@@ -1561,11 +1568,27 @@ function nextContractCode(db, type) {
 
 // Shared by the /contract command and the button flow, so the rules stay in one place.
 // Admin contracts are active at once. Any other role's contract is pending until an admin approves it.
+// Counterparties are matched on the last 7 digits of the phone, so +998, spaces and dashes do not matter.
+const last7 = (phone) => {
+  const d = String(phone ?? '').replace(/\D/g, '');
+  return d.length >= 7 ? d.slice(-7) : null;
+};
+// Returns the existing counterparty with the same phone, or null. The first one entered wins.
+function findCounterparty(db, phone) {
+  const key = last7(phone);
+  if (!key) return null;
+  return db.counterpartyPhones().find((c) => last7(c.phone) === key) ?? null;
+}
+
 async function saveContract(deps, chatId, userId, role, p) {
   const reply = (t, extra) => deps.tg.sendMessage(chatId, t, extra);
   const allowed = can(role, 'contract.propose') || (p.from_receipt && can(role, 'delivery.add'));
   if (!allowed) return reply('Договоры создаёт только администратор или контролёр.');
   const type = p.type ?? 'service';
+  const matched = findCounterparty(deps.db, p.phone);
+  const matchNote = matched && matched.contractor !== p.contractor
+    ? `\nТелефон уже есть у контрагента «${matched.contractor}». Использован он, не новый.` : '';
+  if (matched) p.contractor = matched.contractor;
   if (!p.code) p.code = nextContractCode(deps.db, type);
   if (deps.db.getContract(p.code)) return reply(`Договор ${p.code} уже существует.`);
   const isAdmin = can(role, 'contract.create');
@@ -1583,7 +1606,7 @@ async function saveContract(deps, chatId, userId, role, p) {
   const cur = deps.cfg.currency;
   const c = deps.db.getContract(p.code);
   const doc = contractDocument(c, deps.db.contractItems(id), cur);
-  if (isAdmin) return reply(`Договор ${p.code} создан ${stampAt(deps)} (#${id}).\n\n${doc}`);
+  if (isAdmin) return reply(`Договор ${p.code} создан ${stampAt(deps)} (#${id}).${matchNote}\n\n${doc}`);
 
   const text = `Новый договор #${id} ждёт утверждения\n${p.code} ${p.name}\nПодрядчик: ${p.contractor}\n` +
     `Сумма: ${money(p.total, cur)}`;

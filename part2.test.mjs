@@ -277,3 +277,34 @@ test('service payment from the Mini App: an approved act is paid to the named pa
   assert.ok(deps.db.getAct(1).paid_at);
   assert.match(last(), /Получил: Алишер Каримов, тел\. \+998901234567/);
 });
+
+test('counterparty: the same last 7 digits of the phone reuse the existing name, any format', async () => {
+  const { deps, last } = setup();
+  await webApp(deps, ADMIN, { kind: 'contract', type: 'service', contractor: 'ООО Строй', phone: '+998 90 123-45-67', note: '', due_date: null,
+    items: [{ name: 'Кладка', unit: 'м²', qty: '10', unit_price: 50000 }] });
+  await webApp(deps, ADMIN, { kind: 'contract', type: 'service', contractor: 'Строй Плюс', phone: '90 1234567', note: '', due_date: null,
+    items: [{ name: 'Штукатурка', unit: 'м²', qty: '10', unit_price: 30000 }] });
+  assert.match(last(), /Телефон уже есть у контрагента «ООО Строй»/);
+  const c2 = deps.db.getContract('SRV-0002');
+  assert.equal(c2.contractor, 'ООО Строй');
+});
+
+test('counterparty: a different number makes a new counterparty', async () => {
+  const { deps, last } = setup();
+  await webApp(deps, ADMIN, { kind: 'contract', type: 'service', contractor: 'ООО Строй', phone: '+998901234567', note: '', due_date: null,
+    items: [{ name: 'Кладка', unit: 'м²', qty: '10', unit_price: 50000 }] });
+  await webApp(deps, ADMIN, { kind: 'contract', type: 'service', contractor: 'Анвар', phone: '+998901234568', note: '', due_date: null,
+    items: [{ name: 'Окраска', unit: 'м²', qty: '10', unit_price: 20000 }] });
+  assert.doesNotMatch(last(), /уже есть/);
+  assert.equal(deps.db.getContract('SRV-0002').contractor, 'Анвар');
+});
+
+test('counterparty: a team with a known phone is recorded under the existing name', async () => {
+  const { deps, last } = setup();
+  await webApp(deps, ADMIN, { kind: 'contract', type: 'supply', contractor: 'ООО Бетон', phone: '+998901112233', note: '', due_date: null,
+    items: [{ name: 'Цемент М500', unit: 'т', qty: '10', unit_price: 800000 }] });
+  await webApp(deps, FOREMAN, { kind: 'act', provider: { name: 'Бригадир Анвар', phone: '8 901 112 233' }, text: '',
+    lines: [{ item: 'Стяжка', unit: 'м²', qty: '1', unit_price: 1000 }] });
+  assert.match(last(), /без договора \(ООО Бетон\)/);
+  assert.equal(deps.db.getContractById(deps.db.getAct(1).contract_id).contractor, 'ООО Бетон');
+});
