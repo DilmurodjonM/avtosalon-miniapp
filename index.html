@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Avtosalon</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root { --bg: var(--tg-theme-bg-color, #ffffff); --fg: var(--tg-theme-text-color, #111); --hint: var(--tg-theme-hint-color, #777);
+          --btn: var(--tg-theme-button-color, #2481cc); --btn-fg: var(--tg-theme-button-text-color, #fff);
+          --card: var(--tg-theme-secondary-bg-color, #f1f1f1); }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; font: 16px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--hint); margin: 0 0 16px; font-size: 14px; }
+  .label { font-weight: 600; margin: 18px 0 8px; }
+  .contracts { display: grid; gap: 8px; }
+  .opt { display: block; width: 100%; text-align: left; padding: 12px; border-radius: 10px; border: 2px solid transparent;
+         background: var(--card); color: var(--fg); font: inherit; }
+  .opt small { display: block; color: var(--hint); }
+  .opt.on { border-color: var(--btn); }
+  input, textarea { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid var(--hint); background: var(--bg);
+                    color: var(--fg); font: inherit; }
+  textarea { min-height: 88px; resize: vertical; }
+  .quick { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .quick button { padding: 6px 10px; border-radius: 16px; border: 1px solid var(--hint); background: none; color: var(--fg); font: inherit; font-size: 14px; }
+  .actions { display: grid; gap: 8px; margin-top: 22px; }
+  .primary { padding: 14px; border: 0; border-radius: 10px; background: var(--btn); color: var(--btn-fg); font: inherit; font-weight: 600; }
+  .secondary { padding: 12px; border: 0; border-radius: 10px; background: var(--card); color: var(--fg); font: inherit; }
+  .primary:disabled { opacity: .5; }
+  .err { color: #d33; min-height: 20px; margin-top: 10px; font-size: 14px; }
+  .empty { color: var(--hint); }
+</style>
+</head>
+<body>
+<h1 id="title">New act</h1>
+<p class="sub" id="sub">Pick the contract, enter the amount and describe the work.</p>
+
+<div class="label">Contract</div>
+<div class="contracts" id="contracts"></div>
+<p class="empty" id="noContracts" hidden>No contracts yet. Ask the admin to add them.</p>
+
+<div class="label">Amount (<span id="cur">UZS</span>)</div>
+<input id="amount" inputmode="numeric" autocomplete="off" placeholder="e.g. 400 000">
+
+<div class="label" id="descLabel">Description</div>
+<textarea id="text" maxlength="300" placeholder="e.g. Concrete for columns, axis B"></textarea>
+<div class="quick" id="quick"></div>
+
+<div class="err" id="err"></div>
+<div class="actions">
+  <button class="primary" id="send" disabled>Send</button>
+  <button class="secondary" id="cancel">Cancel</button>
+</div>
+
+<script>
+(function () {
+  const tg = window.Telegram && Telegram.WebApp ? Telegram.WebApp : null;
+  if (tg) { tg.ready(); tg.expand(); }
+
+  const params = new URLSearchParams(location.search);
+  const kind = params.get('kind') === 'expense' ? 'expense' : 'act';
+  const contracts = (params.get('c') || '').split(';').filter(Boolean).map(s => {
+    const i = s.indexOf('|');
+    return { code: s.slice(0, i), name: s.slice(i + 1) };
+  });
+  const quickTexts = kind === 'act'
+    ? ['Concrete', 'Blockwork', 'Rebar', 'Electrical', 'Plumbing', 'Finishing']
+    : ['Cable', 'Fuel', 'Tools', 'Transport', 'Materials'];
+
+  let chosen = null;
+  const $ = id => document.getElementById(id);
+  const fmt = n => n.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+
+  $('title').textContent = kind === 'act' ? 'New act' : 'New expense';
+  $('descLabel').textContent = kind === 'act' ? 'What work was done' : 'What was paid for';
+  $('sub').textContent = kind === 'act'
+    ? 'Pick the contract, enter the amount and describe the work. The admin will approve it.'
+    : 'Pick the contract, enter the amount and what it was for.';
+  if (!contracts.length) $('noContracts').hidden = false;
+
+  contracts.forEach(c => {
+    const b = document.createElement('button');
+    b.className = 'opt';
+    b.type = 'button';
+    b.innerHTML = '';
+    const strong = document.createElement('strong'); strong.textContent = c.code;
+    const small = document.createElement('small'); small.textContent = c.name;
+    b.append(strong, small);
+    b.onclick = () => {
+      chosen = c.code;
+      document.querySelectorAll('.opt').forEach(x => x.classList.toggle('on', x === b));
+      check();
+    };
+    $('contracts').appendChild(b);
+  });
+
+  quickTexts.forEach(t => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = t;
+    b.onclick = () => { $('text').value = $('text').value ? $('text').value + ', ' + t : t; check(); };
+    $('quick').appendChild(b);
+  });
+
+  $('amount').addEventListener('input', () => {
+    const digits = $('amount').value.replace(/\D/g, '');
+    $('amount').value = digits ? fmt(digits) : '';
+    check();
+  });
+  $('text').addEventListener('input', check);
+
+  function amountValue() {
+    const n = Number($('amount').value.replace(/\s/g, ''));
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+
+  function check() {
+    $('send').disabled = !(chosen && amountValue() && $('text').value.trim());
+  }
+
+  $('send').onclick = () => {
+    $('err').textContent = '';
+    const text = $('text').value.replace(/\s+/g, ' ').trim();
+    const amount = amountValue();
+    if (!chosen) return ($('err').textContent = 'Pick a contract.');
+    if (!amount) return ($('err').textContent = 'Enter the amount in whole numbers.');
+    if (!text) return ($('err').textContent = 'Write a short description.');
+    const payload = JSON.stringify({ kind, code: chosen, amount, text });
+    if (tg && tg.sendData) {
+      tg.sendData(payload); // Telegram closes the form and the bot records it.
+    } else {
+      $('err').textContent = 'Open this form from the Telegram bot to send it.';
+    }
+  };
+  $('cancel').onclick = () => (tg ? tg.close() : history.back());
+})();
+</script>
+</body>
+</html>
