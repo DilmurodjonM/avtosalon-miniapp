@@ -7,21 +7,31 @@
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root {
-    --bg: #f4f5f7;          /* soft gray page */
+    --bg: #eef2ef;          /* soft gray-green page */
     --fg: #1b2a41;          /* deep navy text */
     --hint: #6b7280;        /* muted gray hints */
     --card: #ffffff;        /* white cards and options */
     --line: #d9dde4;        /* thin borders */
-    --gold: #b8912f;        /* main button */
-    --gold-hi: #d4ad4a;     /* selected option border */
+    --input: #f7f9f8;       /* field background */
+    --bar: #1e7a4c;         /* header bar (palette) */
+    --gold: #1e7a4c;        /* main button (palette) */
+    --gold-hi: #2f9e6a;     /* selected option border */
     --gold-fg: #ffffff;
     --ok: #2e7d5b;          /* approve / success */
     --bad: #b3261e;         /* reject / error */
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 18px 16px 24px; font: 16px/1.45 -apple-system, 'Segoe UI', Roboto, system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  [hidden] { display: none !important; }
+  body { margin: 0; padding: 0 16px 24px; font: 16px/1.45 -apple-system, 'Segoe UI', Roboto, system-ui, sans-serif; background: var(--bg); color: var(--fg); }
   h1 { font-size: 21px; font-weight: 700; letter-spacing: .01em; margin: 0 0 4px; color: var(--fg); }
-  .sub { color: var(--hint); margin: 0 0 16px; font-size: 14px; }
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 -16px 10px; padding: 14px 16px;
+         background: var(--bar); color: #fff; }
+  .bar h1 { color: #fff; margin: 0; }
+  .bar button { border: 0; border-radius: 20px; padding: 7px 12px; background: rgba(255,255,255,.2); color: #fff; font: inherit; font-size: 14px; white-space: nowrap; }
+  .sub { color: var(--hint); margin: 12px 0 4px; font-size: 14px; }
+  .card { background: var(--card); border-radius: 16px; padding: 14px; margin: 12px 0; box-shadow: 0 2px 8px rgba(0,0,0,.07); }
+  .card > .label:first-child { margin-top: 0; }
+  .card input, .card textarea, .card select { background: var(--input); }
   .label { font-weight: 600; font-size: 14px; margin: 20px 0 8px; color: var(--fg); }
   .contracts { display: grid; gap: 8px; }
   .opt { display: block; width: 100%; text-align: left; padding: 12px; border-radius: 10px; border: 2px solid transparent;
@@ -39,6 +49,7 @@
   .check input { width: 20px; height: 20px; flex: none; margin: 1px 0 0; padding: 0; }
   .actions { display: grid; gap: 8px; margin-top: 22px; }
   .primary { padding: 14px; border: 0; border-radius: 12px; background: var(--gold); color: var(--gold-fg); font: inherit; font-weight: 600; letter-spacing: .02em; }
+  .primary, .secondary { border-radius: 16px !important; }
   .secondary { padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--fg); font: inherit; }
   .primary:disabled { opacity: .5; }
   .err { color: var(--bad); min-height: 20px; margin-top: 10px; font-size: 14px; }
@@ -46,16 +57,19 @@
 </style>
 </head>
 <body>
-<h1 id="title"></h1>
+<div class="bar">
+  <h1 id="title"></h1>
+  <button type="button" id="home">Bosh sahifa</button>
+</div>
 <p class="sub" id="sub"></p>
 
-<div id="contractBlock">
+<div class="card" id="contractBlock">
   <div class="label">Шартнома</div>
   <div class="contracts" id="contracts"></div>
   <p class="empty" id="noContracts" hidden>Шартномалар ҳали йўқ. Администратордан қўшишни сўранг.</p>
 </div>
 
-<div id="contractFieldsBlock" hidden>
+<div class="card" id="contractFieldsBlock" hidden>
   <div class="label">Шартнома коди (лотин ҳарфи, рақам ёки тире)</div>
   <input id="ccode" autocomplete="off" autocapitalize="characters" maxlength="20" placeholder="масалан, K1">
   <div class="label">Шартнома номи</div>
@@ -64,19 +78,19 @@
   <input id="ccontractor" autocomplete="off" maxlength="200" placeholder="пудратчи номи">
 </div>
 
-<div id="workersBlock" hidden>
+<div class="card" id="workersBlock" hidden>
   <div class="label">Бугун объектдаги одамлар сони</div>
   <input id="workers" inputmode="numeric" autocomplete="off" placeholder="масалан, 12">
 </div>
 
-<div id="supplierBlock" hidden>
+<div class="card" id="supplierBlock" hidden>
   <div class="label">Етказиб берувчи</div>
   <input id="supplier" list="sList" autocomplete="off" placeholder="етказиб берувчи номи">
   <datalist id="sList"></datalist>
   <select id="supplierSel" hidden></select>
 </div>
 
-<div id="materialBlock" hidden>
+<div class="card" id="materialBlock" hidden>
   <div class="label">Материал</div>
   <input id="material" list="mList" autocomplete="off" placeholder="масалан, цемент М500">
   <datalist id="mList"></datalist>
@@ -91,23 +105,23 @@
   <input id="noteNo" autocomplete="off" placeholder="масалан, 0457">
 </div>
 
-<div id="amountBlock" hidden>
+<div class="card" id="amountBlock" hidden>
   <div class="label" id="amountLabel">Сумма (<span id="cur">UZS</span>)</div>
   <input id="amount" inputmode="numeric" autocomplete="off" placeholder="масалан, 400 000">
 </div>
 
-<div id="dateBlock" hidden>
+<div class="card" id="dateBlock" hidden>
   <div class="label">Сана</div>
   <input id="day" type="date">
 </div>
 
-<div id="textBlock">
+<div class="card" id="textBlock">
   <div class="label" id="descLabel">Изоҳ</div>
   <textarea id="text" maxlength="300" placeholder=""></textarea>
   <div class="quick" id="quick"></div>
 </div>
 
-<label class="check" id="confirmBlock" hidden>
+<label class="check card" id="confirmBlock" hidden>
   <input type="checkbox" id="confirm">
   <span id="confirmText"></span>
 </label>
@@ -321,6 +335,7 @@
     }
   }
   $('cancel').onclick = () => (tg ? tg.close() : history.back());
+  $('home').onclick = () => (tg ? tg.close() : history.back());
   check();
 })();
 </script>
