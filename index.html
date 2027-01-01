@@ -130,6 +130,20 @@
   <button type="button" class="secondary" id="addNs">+ Позиция қўшиш</button>
 </div>
 
+<div class="card" id="ncBlock" hidden>
+  <div class="label">Бригада (шартномасиз)</div>
+  <p class="empty">Шартнома бўлмаса ҳам акт ёзиш мумкин. Акт «шартномасиз» деб белгиланади; тўлов учун прораб, администратор ва тўловчи тасдиғи керак.</p>
+  <div class="label">Исм (бригадир ёки компания)</div>
+  <input id="ncName" autocomplete="off" maxlength="200" placeholder="исм ёки компания">
+  <div class="label">Телефон</div>
+  <input id="ncPhone" inputmode="tel" autocomplete="off" maxlength="30" placeholder="+998 __ ___ __ __">
+  <div class="label">ИНН ёки паспорт (ихтиёрий)</div>
+  <input id="ncId" autocomplete="off" maxlength="60" placeholder="масалан, AB1234567">
+  <div class="label">Бажарилган ишлар (миқдор ва нарх)</div>
+  <div id="ncItems"></div>
+  <button type="button" class="secondary" id="addNc">+ Иш қўшиш</button>
+</div>
+
 <div class="card" id="noteBlock" hidden>
   <div class="label">Накладной рақами (қоғоздан; ёзилмаса қабул қилинмайди)</div>
   <input id="noteNo" autocomplete="off" placeholder="масалан, 0457">
@@ -192,6 +206,7 @@
 
   let chosen = null;
   let newSup = false;
+  let noCon = false;
   const $ = id => document.getElementById(id);
   const fmt = n => n.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
   const show = (id, on) => { $(id).hidden = !on; };
@@ -301,6 +316,7 @@
       document.querySelectorAll('.opt').forEach(x => x.classList.toggle('on', x === b));
       if (lotGroup) lotGroup.reset();
       setNewSup(false);
+      setNoCon(false);
       check();
     };
     $('contracts').appendChild(b);
@@ -490,6 +506,58 @@
     show('newSupBlock', false);
   }
 
+  // Act for a team with no contract: provider details and work lines with their own unit and price.
+  const ncItems = [];
+  function addNcRow() {
+    const wrap = document.createElement('div');
+    wrap.className = 'itemrow';
+    const name = document.createElement('input'); name.autocomplete = 'off'; name.maxLength = 80; name.placeholder = 'иш номи';
+    const l1 = document.createElement('div'); l1.className = 'line2';
+    const qty = document.createElement('input'); qty.inputMode = 'decimal'; qty.autocomplete = 'off'; qty.placeholder = 'миқдор';
+    const unit = document.createElement('select'); UNITS.forEach(u => unit.appendChild(new Option(u, u)));
+    l1.append(qty, unit);
+    const l2 = document.createElement('div'); l2.className = 'line2';
+    const price = document.createElement('input'); price.inputMode = 'numeric'; price.autocomplete = 'off'; price.placeholder = 'бирлик нархи (UZS)';
+    const sum = document.createElement('div'); sum.className = 'rowsum';
+    l2.append(price, sum);
+    const rm = document.createElement('button'); rm.type = 'button'; rm.textContent = 'Ўчириш';
+    const rec = { name, qty, unit, price, sum };
+    const refresh = () => {
+      const q = parseQ(qty.value);
+      const p = Number(price.value.replace(/\s/g, ''));
+      const v = q !== null && Number.isSafeInteger(p) && p > 0 ? Math.round(q * p) : 0;
+      sum.textContent = v ? fmt(String(v)) + ' UZS' : '';
+      check();
+    };
+    price.addEventListener('input', () => { const d = price.value.replace(/\D/g, ''); price.value = d ? fmt(d) : ''; refresh(); });
+    [name, qty].forEach(el => el.addEventListener('input', refresh));
+    unit.addEventListener('change', check);
+    rm.onclick = () => { wrap.remove(); ncItems.splice(ncItems.indexOf(rec), 1); check(); };
+    wrap.append(name, l1, l2, rm);
+    $('ncItems').appendChild(wrap);
+    ncItems.push(rec);
+  }
+  $('addNc').onclick = () => { addNcRow(); check(); };
+  ['ncName', 'ncPhone', 'ncId'].forEach(id => $(id).addEventListener('input', check));
+  function setNoCon(on) {
+    noCon = on;
+    show('ncBlock', on);
+    show('lotBlock', !on && !!layout.lot);
+    document.querySelectorAll('#contracts .opt').forEach(x => x.classList.toggle('on', on ? x.dataset.nc === '1' : x.dataset.nc !== '1' && x.dataset.code === chosen));
+    if (on) { chosen = null; if (!ncItems.length) addNcRow(); }
+    check();
+  }
+  if (kind === 'act') {
+    const nb = document.createElement('button');
+    nb.className = 'opt'; nb.type = 'button'; nb.dataset.nc = '1';
+    const strong = document.createElement('strong'); strong.textContent = '+ Бригада (шартномасиз)';
+    const small = document.createElement('small'); small.textContent = 'шартнома йўқ';
+    nb.append(strong, small);
+    nb.onclick = () => setNoCon(true);
+    $('contracts').appendChild(nb);
+    show('ncBlock', false);
+  }
+
   function amountValue() {
     const n = Number($('amount').value.replace(/\s/g, ''));
     return Number.isSafeInteger(n) && n > 0 ? n : null;
@@ -551,6 +619,24 @@
         kind, contract: chosen, note_no: noteNo, date: $('day').value, note: text,
         confirm: $('confirm').checked, items: got.items,
       } };
+    }
+    if (kind === 'act' && noCon) {
+      const name = clean($('ncName').value);
+      const phone = clean($('ncPhone').value);
+      if (!name) return { error: 'Исмни киритинг.' };
+      if (!phone) return { error: 'Телефон рақамини киритинг.' };
+      const lines = [];
+      for (const r of ncItems) {
+        const n = clean(r.name.value);
+        const q = parseQ(r.qty.value);
+        const pr = r.price.value.replace(/\s/g, '');
+        if (!n) return { error: 'Иш номини киритинг.' };
+        if (q === null) return { error: `«${n}»: миқдорни киритинг (нолдан катта).` };
+        if (!/^\d+$/.test(pr) || Number(pr) <= 0) return { error: `«${n}»: нархни бутун сон билан киритинг.` };
+        lines.push({ item: n, unit: r.unit.value, qty: r.qty.value.trim(), unit_price: Number(pr) });
+      }
+      if (!lines.length) return { error: 'Камида битта иш қўшинг.' };
+      return { payload: { kind, provider: { name, phone, id_no: clean($('ncId').value) }, text, lines } };
     }
     if (kind === 'act') {
       if (!chosen) return { error: 'Шартномани танланг.' };

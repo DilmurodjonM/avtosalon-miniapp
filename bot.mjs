@@ -219,6 +219,7 @@ function parseReceiptLot(d, todayKey) {
 
 // Work act with several lines: contract, lines (name and quantity), optional remark.
 function parseActLines(d) {
+  if (d.provider && typeof d.provider === 'object') return parseNoContractAct(d);
   const code = typeof d.code === 'string' ? d.code.trim().toUpperCase() : '';
   const text = d.text ? cleanText(d.text, 200) : '';
   if (!isValidCode(code) || text === null) return null;
@@ -226,6 +227,28 @@ function parseActLines(d) {
   const lines = d.lines.map(parseLineItem);
   if (lines.some((l) => l === null)) return null;
   return { kind: 'act', lines: true, code, text, items: lines };
+}
+
+// Act for a team with no contract: provider details and lines with their own unit and price.
+function parseNoContractAct(d) {
+  const pv = d.provider;
+  const name = cleanText(pv.name, 200);
+  const phone = pv.phone ? cleanText(pv.phone, 30) : null;
+  const idNo = pv.id_no ? cleanText(pv.id_no, 60) : null;
+  const text = d.text ? cleanText(d.text, 200) : '';
+  if (!name || !phone || text === null) return null;
+  if (!Array.isArray(d.lines) || !d.lines.length || d.lines.length > 50) return null;
+  const items = d.lines.map((l) => {
+    if (!l || typeof l !== 'object') return null;
+    const item = cleanText(l.item, 80);
+    const unit = cleanText(l.unit, 10);
+    const qty = parseQty(l.qty);
+    const price = parseAmount(String(l.unit_price ?? ''));
+    if (!item || !unit || qty === null || price === null || price <= 0) return null;
+    return { item, unit, qty, unit_price: price };
+  });
+  if (items.some((it) => it === null)) return null;
+  return { kind: 'act', lines: true, noContract: true, provider: { name, phone, id_no: idNo }, text, items };
 }
 
 function parseLineItem(it) {
@@ -464,6 +487,8 @@ function openStore(file) {
   db.exec(SCHEMA);
   // Contracts added before approval existed are active; new non-admin ones start as 'pending'.
   const contractCols = db.prepare('PRAGMA table_info(contracts)').all().map((c) => c.name);
+  if (!contractCols.includes('no_contract')) db.exec('ALTER TABLE contracts ADD COLUMN no_contract INTEGER NOT NULL DEFAULT 0');
+  if (!contractCols.includes('id_no')) db.exec('ALTER TABLE contracts ADD COLUMN id_no TEXT');
   if (!contractCols.includes('status')) db.exec("ALTER TABLE contracts ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
   if (!contractCols.includes('created_by')) db.exec('ALTER TABLE contracts ADD COLUMN created_by INTEGER');
   if (!contractCols.includes('note')) db.exec("ALTER TABLE contracts ADD COLUMN note TEXT NOT NULL DEFAULT ''");
@@ -513,10 +538,10 @@ function openStore(file) {
 
   return {
     createContract({ code, name, contractor, total, status = 'active', created_by = null, note = '', type = 'service',
-      supplier_id = null, due_date = null, phone = null, doc_date = null }) {
-      const r = q(`INSERT INTO contracts (code,name,contractor,total,status,created_by,note,created_at,type,supplier_id,due_date,phone,doc_date)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(code, name, contractor, total, status, created_by, note, now(), type, supplier_id, due_date, phone, doc_date);
+      supplier_id = null, due_date = null, phone = null, doc_date = null, no_contract = 0, id_no = null }) {
+      const r = q(`INSERT INTO contracts (code,name,contractor,total,status,created_by,note,created_at,type,supplier_id,due_date,phone,doc_date,no_contract,id_no)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(code, name, contractor, total, status, created_by, note, now(), type, supplier_id, due_date, phone, doc_date, no_contract, id_no);
       return Number(r.lastInsertRowid);
     },
     countContracts(type) {
@@ -556,6 +581,12 @@ function openStore(file) {
     },
     getContractById(id) {
       return q('SELECT * FROM contracts WHERE id=?').get(id) ?? null;
+    },
+    countNoContracts() {
+      return q('SELECT COUNT(*) AS n FROM contracts WHERE no_contract=1').get().n;
+    },
+    findNoContract(name) {
+      return q('SELECT * FROM contracts WHERE no_contract=1 AND contractor=? COLLATE NOCASE').get(name) ?? null;
     },
     listContracts() {
       return q(`SELECT c.*,
@@ -1036,9 +1067,11 @@ async function notifyForemenOfAct(deps, act, contract) {
 
 async function notifyAdminsOfAct(deps, act, contract) {
   const cur = deps.cfg.currency;
-  const caption = `Акт #${act.id} по ${contract.code} (${contract.name})\n` +
-    `Сумма: ${money(act.amount, cur)}\nРабота: ${act.description}\n` +
-    `Остаток после утверждения: ${money(contract.total - deps.db.spent(contract.id) - act.amount, cur)}`;
+  const who = contract.no_contract ? `без договора (${contract.contractor}), ${contract.code}` : `по ${contract.code} (${contract.name})`;
+  const left = contract.no_contract ? '' :
+    `\nОстаток после утверждения: ${money(contract.total - deps.db.spent(contract.id) - act.amount, cur)}`;
+  const caption = `Акт #${act.id} ${who}\n` +
+    `Сумма: ${money(act.amount, cur)}\nРабота: ${act.description}${left}`;
   const extra = {
     reply_markup: {
       inline_keyboard: [[
@@ -1278,6 +1311,34 @@ async function saveReceiptLot(deps, msg, role, f) {
     '');
 }
 
+// Act for a team with no contract. Marked "без договора"; needs the same foreman, admin and payer steps before any payment.
+async function saveNoContractAct(deps, msg, role, f) {
+  const chat = msg.chat.id;
+  const reply = (text) => deps.tg.sendMessage(chat, text);
+  const { db, cfg } = deps;
+  const cur = cfg.currency;
+  let c = db.findNoContract(f.provider.name);
+  if (!c) {
+    const n = db.countNoContracts() + 1;
+    const code = `NC-${String(n).padStart(4, '0')}`;
+    const id = db.createContract({
+      code, name: 'Без договора', contractor: f.provider.name, total: 0, status: 'active', created_by: msg.from.id,
+      note: 'Без договора', type: 'service', phone: f.provider.phone, doc_date: localDayKey(new Date(), cfg.timeZone),
+      no_contract: 1, id_no: f.provider.id_no,
+    });
+    c = db.getContractById(id);
+  }
+  const lines = f.items.map((l) => ({ name: l.item, unit: l.unit, qty: l.qty, unit_price: l.unit_price, amount: Math.round(l.qty * l.unit_price) }));
+  const amount = lines.reduce((sum, l) => sum + l.amount, 0);
+  const summary = lines.map((l) => `${l.name} ${fmtQty(l.qty)} ${l.unit}`).join('; ') + (f.text ? `. ${f.text}` : '');
+  const id = db.createAct({ contract_id: c.id, description: summary.slice(0, 300), amount, photo_file_id: null, submitted_by: msg.from.id });
+  db.insertActLines(id, lines.map((l) => ({ contract_item_id: null, ...l })));
+  db.audit(msg.from.id, 'act.submit', `#${id} ${c.code} (без договора) ${amount} ${lines.length} lines`);
+  await notifyForemenOfAct(deps, db.getAct(id), c);
+  return reply(`Акт #${id} без договора (${f.provider.name}) на ${money(amount, cur)} (${lines.length} поз.) создан. ` +
+    'Прораб подтверждает выполнение, администратор утверждает. Оплата возможна только после обоих подтверждений.');
+}
+
 // Work act with several lines. Unit price comes from the contract. Over budget: warning, as for one-line acts.
 async function saveActLines(deps, msg, role, f) {
   const chat = msg.chat.id;
@@ -1285,6 +1346,7 @@ async function saveActLines(deps, msg, role, f) {
   const { db, cfg } = deps;
   const cur = cfg.currency;
   if (!can(role, 'act.submit')) return reply('Нет доступа.');
+  if (f.noContract) return saveNoContractAct(deps, msg, role, f);
   const c = db.getContract(f.code);
   if (!c) return reply(`Договор ${f.code} не найден.`);
   if (c.status !== 'active') return reply(contractNotActiveText(c));
@@ -1553,7 +1615,7 @@ function formKinds(role) {
 function menuKeyboard(role, deps, allContracts) {
   const rows = [];
   const base = deps.cfg.appUrl;
-  const contracts = allContracts.filter((c) => c.status === 'active');
+  const contracts = allContracts.filter((c) => c.status === 'active' && !c.no_contract);
   const contractParam = contracts.map((c) => `${c.code}|${c.name}`).join(';').slice(0, 1500);
   const reportParam = ['ALL|Весь объект', ...contracts.map((c) => `${c.code}|${c.name}`)].join(';').slice(0, 1500);
   const listParam = (names) => names.join(';').slice(0, 1500);
@@ -1880,7 +1942,8 @@ async function handleCallback(cb, deps) {
   }
 
   if (action === 'approve') {
-    const budget = checkBudget(contract.total, deps.db.spent(contract.id), act.amount);
+    // Acts for a team with no contract have no budget to check; the foreman and admin steps still apply.
+    const budget = contract.no_contract ? { ok: true } : checkBudget(contract.total, deps.db.spent(contract.id), act.amount);
     if (!budget.ok) {
       return answer(`Превышен бюджет. Остаток ${money(budget.remaining, cur)}. Администратор должен повысить бюджет (/budget ${contract.code} Сумма).`, true);
     }

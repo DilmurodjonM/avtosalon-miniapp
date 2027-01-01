@@ -186,3 +186,42 @@ test('menu: the delivery button carries the supply items with prices; the act bu
   assert.ok(get('delivery', 'ws').includes('SUP-0001|Цемент М500|т|800000'));
   assert.ok(get('act', 'wv').includes('SRV-0001|Кладка|м²|50000'));
 });
+
+test('act for a team with no contract: provider and lines, then foreman, admin, and payer in order', async () => {
+  const { deps, last, answers } = setup();
+  await webApp(deps, FOREMAN, { kind: 'act', provider: { name: 'Бригада Анвар', phone: '+998935551122', id_no: 'AB1234567' },
+    text: 'Полы', lines: [{ item: 'Стяжка', unit: 'м²', qty: '40', unit_price: 25000 }] });
+  assert.match(last(), /без договора/);
+  const act = deps.db.getAct(1);
+  assert.equal(act.amount, 1000000);
+  const c = deps.db.getContractById(act.contract_id);
+  assert.equal(c.no_contract, 1);
+  assert.equal(c.id_no, 'AB1234567');
+  await press(deps, ACCOUNTANT, 'pay:pay:1');
+  assert.match(answers.at(-1).text, /Нет подтверждения прораба/);
+  await press(deps, FOREMAN, 'act:confirm:1');
+  await press(deps, ACCOUNTANT, 'pay:pay:1');
+  assert.match(answers.at(-1).text, /Нет утверждения администратора/);
+  await press(deps, ADMIN, 'act:approve:1');
+  await press(deps, ACCOUNTANT, 'pay:pay:1');
+  await text(deps, ACCOUNTANT, 'Бригадир Анвар, +998935551122');
+  assert.ok(deps.db.getAct(1).paid_at);
+});
+
+test('a second act for the same team reuses its record; the menu does not offer it as a contract', async () => {
+  const { deps, sent } = setup();
+  const act = { kind: 'act', provider: { name: 'Бригада Анвар', phone: '+998935551122', id_no: '' }, text: '', lines: [{ item: 'Стяжка', unit: 'м²', qty: '1', unit_price: 1000 }] };
+  await webApp(deps, FOREMAN, act);
+  await webApp(deps, FOREMAN, act);
+  assert.equal(deps.db.getAct(2).contract_id, deps.db.getAct(1).contract_id);
+  await handleUpdate({ message: { from: { id: ADMIN }, chat: { id: ADMIN }, text: '/start' } }, deps);
+  const urls = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.web_app?.url).filter(Boolean);
+  const sv = new URL(urls.find((u) => u.includes('kind=act'))).searchParams.get('sv') ?? '';
+  assert.ok(!sv.includes('NC-'), 'no-contract records are not offered as contracts');
+});
+
+test('an act line with no unit or price is refused for a no-contract team', async () => {
+  const { deps, last } = setup();
+  await webApp(deps, FOREMAN, { kind: 'act', provider: { name: 'Бригада Анвар', phone: '+998935551122' }, text: '', lines: [{ item: 'Стяжка', qty: '1' }] });
+  assert.equal(deps.db.getAct(1), null);
+});
