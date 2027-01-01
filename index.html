@@ -137,8 +137,10 @@
   <input id="ncName" autocomplete="off" maxlength="200" placeholder="исм ёки компания">
   <div class="label">Телефон</div>
   <input id="ncPhone" inputmode="tel" autocomplete="off" maxlength="30" placeholder="+998 __ ___ __ __">
-  <div class="label">ИНН ёки паспорт (ихтиёрий)</div>
-  <input id="ncId" autocomplete="off" maxlength="60" placeholder="масалан, AB1234567">
+  <div class="label">ИНН (компания, ихтиёрий)</div>
+  <input id="ncInn" inputmode="numeric" autocomplete="off" maxlength="20" placeholder="компания бўлса">
+  <div class="label">ID рақами (жисмоний шахс, ихтиёрий)</div>
+  <input id="ncId" autocomplete="off" maxlength="60" placeholder="шахс бўлса, паспорт ёки ID">
   <div class="label">Бажарилган ишлар (миқдор ва нарх)</div>
   <div id="ncItems"></div>
   <button type="button" class="secondary" id="addNc">+ Иш қўшиш</button>
@@ -538,7 +540,7 @@
     ncItems.push(rec);
   }
   $('addNc').onclick = () => { addNcRow(); check(); };
-  ['ncName', 'ncPhone', 'ncId'].forEach(id => $(id).addEventListener('input', check));
+  ['ncName', 'ncPhone', 'ncInn', 'ncId'].forEach(id => $(id).addEventListener('input', check));
   function setNoCon(on) {
     noCon = on;
     show('ncBlock', on);
@@ -636,7 +638,7 @@
         lines.push({ item: n, unit: r.unit.value, qty: r.qty.value.trim(), unit_price: Number(pr) });
       }
       if (!lines.length) return { error: 'Камида битта иш қўшинг.' };
-      return { payload: { kind, provider: { name, phone, id_no: clean($('ncId').value) }, text, lines } };
+      return { payload: { kind, provider: { name, phone, inn: clean($('ncInn').value), id_no: clean($('ncId').value) }, text, lines } };
     }
     if (kind === 'act') {
       if (!chosen) return { error: 'Шартномани танланг.' };

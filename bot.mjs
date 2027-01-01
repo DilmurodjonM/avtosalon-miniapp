@@ -234,7 +234,10 @@ function parseNoContractAct(d) {
   const pv = d.provider;
   const name = cleanText(pv.name, 200);
   const phone = pv.phone ? cleanText(pv.phone, 30) : null;
+  // Both are optional: INN for a company, ID number for a person. Many suppliers work as individuals.
+  const inn = pv.inn ? cleanText(pv.inn, 20) : null;
   const idNo = pv.id_no ? cleanText(pv.id_no, 60) : null;
+  if (inn === undefined || idNo === undefined) return null;
   const text = d.text ? cleanText(d.text, 200) : '';
   if (!name || !phone || text === null) return null;
   if (!Array.isArray(d.lines) || !d.lines.length || d.lines.length > 50) return null;
@@ -248,7 +251,7 @@ function parseNoContractAct(d) {
     return { item, unit, qty, unit_price: price };
   });
   if (items.some((it) => it === null)) return null;
-  return { kind: 'act', lines: true, noContract: true, provider: { name, phone, id_no: idNo }, text, items };
+  return { kind: 'act', lines: true, noContract: true, provider: { name, phone, inn, id_no: idNo }, text, items };
 }
 
 function parseLineItem(it) {
@@ -500,6 +503,7 @@ function openStore(file) {
   const contractCols = db.prepare('PRAGMA table_info(contracts)').all().map((c) => c.name);
   if (!contractCols.includes('no_contract')) db.exec('ALTER TABLE contracts ADD COLUMN no_contract INTEGER NOT NULL DEFAULT 0');
   if (!contractCols.includes('id_no')) db.exec('ALTER TABLE contracts ADD COLUMN id_no TEXT');
+  if (!contractCols.includes('inn')) db.exec('ALTER TABLE contracts ADD COLUMN inn TEXT');
   if (!contractCols.includes('status')) db.exec("ALTER TABLE contracts ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
   if (!contractCols.includes('created_by')) db.exec('ALTER TABLE contracts ADD COLUMN created_by INTEGER');
   if (!contractCols.includes('note')) db.exec("ALTER TABLE contracts ADD COLUMN note TEXT NOT NULL DEFAULT ''");
@@ -549,10 +553,10 @@ function openStore(file) {
 
   return {
     createContract({ code, name, contractor, total, status = 'active', created_by = null, note = '', type = 'service',
-      supplier_id = null, due_date = null, phone = null, doc_date = null, no_contract = 0, id_no = null }) {
-      const r = q(`INSERT INTO contracts (code,name,contractor,total,status,created_by,note,created_at,type,supplier_id,due_date,phone,doc_date,no_contract,id_no)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(code, name, contractor, total, status, created_by, note, now(), type, supplier_id, due_date, phone, doc_date, no_contract, id_no);
+      supplier_id = null, due_date = null, phone = null, doc_date = null, no_contract = 0, id_no = null, inn = null }) {
+      const r = q(`INSERT INTO contracts (code,name,contractor,total,status,created_by,note,created_at,type,supplier_id,due_date,phone,doc_date,no_contract,id_no,inn)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(code, name, contractor, total, status, created_by, note, now(), type, supplier_id, due_date, phone, doc_date, no_contract, id_no, inn);
       return Number(r.lastInsertRowid);
     },
     countContracts(type) {
@@ -1335,7 +1339,7 @@ async function saveNoContractAct(deps, msg, role, f) {
     const id = db.createContract({
       code, name: 'Без договора', contractor: f.provider.name, total: 0, status: 'active', created_by: msg.from.id,
       note: 'Без договора', type: 'service', phone: f.provider.phone, doc_date: localDayKey(new Date(), cfg.timeZone),
-      no_contract: 1, id_no: f.provider.id_no,
+      no_contract: 1, id_no: f.provider.id_no, inn: f.provider.inn,
     });
     c = db.getContractById(id);
   }

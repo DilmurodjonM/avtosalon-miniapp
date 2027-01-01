@@ -189,7 +189,7 @@ test('menu: the delivery button carries the supply items with prices; the act bu
 
 test('act for a team with no contract: provider and lines, then foreman, admin, and payer in order', async () => {
   const { deps, last, answers } = setup();
-  await webApp(deps, FOREMAN, { kind: 'act', provider: { name: 'Бригада Анвар', phone: '+998935551122', id_no: 'AB1234567' },
+  await webApp(deps, FOREMAN, { kind: 'act', provider: { name: 'Бригада Анвар', phone: '+998935551122', inn: '', id_no: 'AB1234567' },
     text: 'Полы', lines: [{ item: 'Стяжка', unit: 'м²', qty: '40', unit_price: 25000 }] });
   assert.match(last(), /без договора/);
   const act = deps.db.getAct(1);
@@ -239,4 +239,19 @@ test('every act, approval and payment message carries a date and time', async ()
   await text(deps, ACCOUNTANT, 'Бригадир Анвар, +998935551122');
   assert.match(sent.at(-1).text, new RegExp(`Оплата .* ${T.source}|${T.source}`));
   assert.ok(deps.db.getAct(1).confirmed_at && deps.db.getAct(1).decided_at && deps.db.getAct(1).paid_at, 'times stored for each approval');
+});
+
+test('team details: name and phone only; an individual ID or a company INN, each optional', async () => {
+  const { deps, last } = setup();
+  const base = { name: 'Бригада Анвар', phone: '+998935551122' };
+  await webApp(deps, FOREMAN, { kind: 'act', provider: base, text: '', lines: [{ item: 'Стяжка', unit: 'м²', qty: '1', unit_price: 1000 }] });
+  assert.match(last(), /без договора/);
+  const c1 = deps.db.getContractById(deps.db.getAct(1).contract_id);
+  assert.equal(c1.inn, null); assert.equal(c1.id_no, null);
+  await webApp(deps, FOREMAN, { kind: 'act', provider: { name: 'ООО Анвар Строй', phone: '+998935550000', inn: '301234567' }, text: '', lines: [{ item: 'Кладка', unit: 'м²', qty: '1', unit_price: 1000 }] });
+  const c2 = deps.db.getContractById(deps.db.getAct(2).contract_id);
+  assert.equal(c2.inn, '301234567'); assert.equal(c2.id_no, null);
+  await webApp(deps, FOREMAN, { kind: 'act', provider: { name: 'Ботир', phone: '+998931112233', id_no: 'AB7654321' }, text: '', lines: [{ item: 'Окраска', unit: 'м²', qty: '1', unit_price: 1000 }] });
+  const c3 = deps.db.getContractById(deps.db.getAct(3).contract_id);
+  assert.equal(c3.id_no, 'AB7654321');
 });
