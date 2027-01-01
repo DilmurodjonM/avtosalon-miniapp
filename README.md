@@ -1,6 +1,6 @@
-# Avtosalon Mini App
+# Avtosalon 2 Qurilishi Mini App
 
-Telegram Mini App forms for the Avtosalon bot. Static page, no server.
+Telegram Mini App forms for the Avtosalon 2 Qurilishi bot. Static page, no server.
 Opened from the bot's buttons (or the menu button "Формы"); sends the form to the bot, which applies all rules.
 
 Forms (labels in Uzbek Cyrillic): contract (Янги шартнома), act, expense, daily report,

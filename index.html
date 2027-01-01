@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-<title>Avtosalon</title>
+<title>Avtosalon 2 Qurilishi</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root {
@@ -163,7 +163,7 @@
   const show = (id, on) => { $(id).hidden = !on; };
 
   const TEXT = {
-    home:     { title: 'Avtosalon', sub: 'Керакли формани танланг.' },
+    home:     { title: 'Avtosalon 2 Qurilishi', sub: 'Выберите форму.' },
     act:      { title: 'Янги акт', sub: 'Шартномани танланг, суммани киритинг ва ишни ёзинг. Акт аввал прораб, кейин администратор томонидан тасдиқланади.', desc: 'Бажарилган иш', amount: 'Сумма' },
     expense:  { title: 'Янги харажат', sub: 'Шартномани танланг, суммани киритинг ва тўлов нима учунлигини ёзинг.', desc: 'Нима учун тўлов', amount: 'Сумма' },
     report:   { title: 'Кунлик ҳисобот', sub: 'Объектни танланг, одамлар сонини ва бугун нима қилинганини қисқача ёзинг.', desc: 'Бугун нима қилинди' },
@@ -182,12 +182,12 @@
 
   // Home: big tiles, one tap to each form. Tiles keep the same URL parameters and change only kind.
   const TILES = [
-    { kind: 'act', title: 'Янги акт', sub: 'Бажарилган иш учун акт' },
-    { kind: 'expense', title: 'Янги харажат', sub: 'Шартнома бўйича тўлов' },
-    { kind: 'report', title: 'Кунлик ҳисобот', sub: 'Бугун объектда нима бўлди' },
-    { kind: 'delivery', title: 'Материал етказиб бериш', sub: 'Накладной билан киритиш' },
-    { kind: 'payment', title: 'Етказиб берувчига тўлов', sub: 'Квитанция рақами билан' },
-    { kind: 'contract', title: 'Янги шартнома', sub: 'Администратор тасдиқлайди' },
+    { kind: 'act', title: 'Новый акт', sub: 'Акт по выполненной работе' },
+    { kind: 'expense', title: 'Новый расход', sub: 'Оплата по договору' },
+    { kind: 'report', title: 'Отчёт за день', sub: 'Что сделано на объекте сегодня' },
+    { kind: 'delivery', title: 'Поставка материалов', sub: 'Накладная обязательна' },
+    { kind: 'payment', title: 'Оплата поставщику', sub: 'С номером квитанции' },
+    { kind: 'contract', title: 'Новый договор', sub: 'Утверждает администратор' },
   ];
   if (kind === 'home') {
     document.body.classList.add('home');
@@ -204,7 +204,7 @@
       a.append(strong, small);
       $('tiles').appendChild(a);
     });
-    if (!$('tiles').children.length) $('sub').textContent = 'Сизга рухсат берилган форма йўқ.';
+    if (!$('tiles').children.length) $('sub').textContent = 'Для вашей роли форм нет.';
     return;
   }
   $('amountLabel').innerHTML = `${T.amount} (<span id="cur">UZS</span>)`;
