@@ -261,8 +261,8 @@ test('menu follows the business sequence, with the same names as the home tiles'
   await handleUpdate({ message: { from: { id: ADMIN }, chat: { id: ADMIN }, text: '/start' } }, deps);
   const labels = sent.at(-1).extra.reply_markup.inline_keyboard.map((r) => r[0].text);
   const order = ['Договор (Келишув) - Товар', 'Договор (Келишув) - Хизмат', 'Приемка (Кабул килиш) - Товар',
-    'Приемка (Кабул килиш) - Хизмат', 'Отчет за день (Кунлик Хисобот)', 'Оплата (Тулов) - Товар',
-    'Оплата (Тулов) - Хизмат', 'Кунлик майда харажатлар'];
+    'Приемка (Кабул килиш) - Хизмат', 'Оплата (Тулов) - Товар', 'Оплата (Тулов) - Хизмат',
+    'Отчет за день (Кунлик Хисобот)', 'Кунлик майда харажатлар'];
   assert.deepEqual(labels.filter((l) => order.includes(l)), order);
 });
 

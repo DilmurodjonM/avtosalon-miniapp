@@ -1681,9 +1681,9 @@ function menuKeyboard(role, deps, allContracts) {
   add(base && can(role, 'contract.propose'), appBtn('Договор (Келишув) - Хизмат', 'contract', 'primary', { type: 'service', ci }));
   add(base && can(role, 'delivery.add'), appBtn('Приемка (Кабул килиш) - Товар', 'delivery', 'success', { sp: supplyParam, ws: itemsOf('supply') }));
   add(base && can(role, 'act.submit'), appBtn('Приемка (Кабул килиш) - Хизмат', 'act', 'primary', { sv: serviceParam, wv: itemsOf('service') }));
-  add(base && can(role, 'act.submit'), appBtn('Отчет за день (Кунлик Хисобот)', 'report', 'success', { c: reportParam }));
   add(base && can(role, 'payment.add'), appBtn('Оплата (Тулов) - Товар', 'payment', 'success', { sp: supplyParam }));
   add(base && can(role, 'payment.add'), appBtn('Оплата (Тулов) - Хизмат', 'actpay', 'success', { aa: unpaid }));
+  add(base && can(role, 'act.submit'), appBtn('Отчет за день (Кунлик Хисобот)', 'report', 'success', { c: reportParam }));
   add(base && can(role, 'expense.add'), appBtn('Кунлик майда харажатлар', 'expense', 'danger', { c: contractParam }));
   if (can(role, 'view')) {
     rows.push([cbBtn('Сводка', 'menu:dashboard', 'primary'), cbBtn('Договоры', 'menu:contracts', 'primary')]);
