@@ -101,8 +101,8 @@ test('a payment over the contract debt warns; confirm records it on the contract
   await supplyContract(deps);
   await webApp(deps, 3, receipt({ amount: 400000 }));
   await webApp(deps, 2, { kind: 'payment', contract: 'S1', amount: 500000, note: '', date: '', payee_name: 'Алишер', payee_phone: '+998901234567' });
-  assert.match(last(), /Оплата больше долга по S1/);
-  await webApp(deps, 2, { kind: 'payment', contract: 'S1', amount: 500000, note: '', date: '', confirm: true, payee_name: 'Алишер', payee_phone: '+998901234567' });
+  assert.match(last(), /Оплата больше долга не принимается/);
+  await webApp(deps, 2, { kind: 'payment', contract: 'S1', amount: 400000, note: '', date: '', payee_name: 'Алишер', payee_phone: '+998901234567' });
   assert.match(last(), /Оплата R-0001 по S1 записана[\s\S]*Получил: Алишер, тел\. \+998901234567/);
   const payRows = deps.db.paymentsOn(TODAY);
   assert.equal(payRows[0].contract_code, 'S1');

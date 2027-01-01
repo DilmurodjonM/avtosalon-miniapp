@@ -1324,9 +1324,16 @@ async function savePayment(deps, msg, role, f) {
       return reply('Укажите, кому оплачено: имя получателя и телефон. Иногда деньги получает представитель поставщика.');
     }
     const csup = db.findSupplierById(contract.supplier_id);
-    const owedC = db.contractReceived(contract.id) - db.contractPaidToSupplier(contract.id);
+    const received = db.contractReceived(contract.id);
+    const owedC = received - db.contractPaidToSupplier(contract.id);
+    // Hard rules: no payment without a receipt, and never more than what was received.
+    if (received <= 0) {
+      return reply(`Оплата невозможна: по ${contract.code} нет приёмки (накладной). Сначала запишите поставку.`);
+    }
+    if (f.amount > owedC) {
+      return reply(`Оплата невозможна: по ${contract.code} принято на ${money(received, cur)}, уже оплачено ${money(received - owedC, cur)}, долг ${money(owedC, cur)}. Оплата больше долга не принимается.`);
+    }
     const warns = [];
-    if (f.amount > owedC) warns.push(`Оплата больше долга по ${contract.code}: долг ${money(owedC, cur)}. Если это аванс, отметьте «Подтверждаю».`);
     const same = db.findSamePayment(csup.id, f.date, f.amount);
     if (same.length) warns.push(`Похожая оплата уже есть: ${receiptNo(same[0].id)}, ${money(same[0].amount, cur)}, ${same[0].paid_on}.`);
     if (warns.length && !f.confirm) {
@@ -1342,31 +1349,7 @@ async function savePayment(deps, msg, role, f) {
       `Долг по договору после оплаты: ${money(owedC - f.amount, cur)}.`);
   }
 
-  const sup = db.findSupplier(f.supplier);
-  if (!sup) return reply(`Поставщик «${f.supplier}» не найден. Сначала запишите поставку от него.`);
-  const bal = db.supplierBalances().find((s) => s.id === sup.id);
-  const owed = bal.received - bal.paid;
-
-  const warnings = [];
-  if (f.amount > owed) {
-    warnings.push(`Оплата больше долга: долг ${money(owed, cur)}. Если это аванс, отметьте «Это отдельная запись».`);
-  }
-  const similar = db.findSamePayment(sup.id, f.date, f.amount);
-  if (similar.length) {
-    const s = similar[0];
-    warnings.push(`Похожая оплата уже есть: ${receiptNo(s.id)}, ${money(s.amount, cur)}, ${s.paid_on}.`);
-  }
-  if (warnings.length && !f.confirm) {
-    return reply(`${warnings.join('\n')}\nЕсли запись верна, откройте форму снова и отметьте «Это отдельная запись».`);
-  }
-
-  const id = db.insertSupplierPayment({
-    supplier_id: sup.id, amount: f.amount, note: f.note, paid_on: f.date,
-    duplicate_ok: warnings.length ? 1 : 0, created_by: msg.from.id,
-  });
-  db.audit(msg.from.id, 'payment.add', `${receiptNo(id)} ${sup.name} ${f.amount}`);
-  return reply(`Оплата ${receiptNo(id)} записана: ${money(f.amount, cur)} → ${sup.name}.\n` +
-    `Квитанцию подпишет поставщик. Долг после оплаты: ${money(owed - f.amount, cur)}.`);
+  return reply('Оплата поставщику только по договору на поставку и после приёмки. Выберите договор.');
 }
 
 // Balances per supplier (received, paid, owed) and per material (main item with its substitutes).

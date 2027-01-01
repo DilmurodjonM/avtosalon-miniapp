@@ -114,26 +114,36 @@ test('an analog must name a material that already exists', async () => {
 test('accountant pays a supplier and gets a receipt number; the debt goes down', async () => {
   const { deps, last } = setup();
   await webApp(deps, 3, delivery());
-  await webApp(deps, 2, { kind: 'payment', supplier: 'ООО Бетон', amount: 3000000, note: 'аванс 1' });
-  assert.match(last(), /Оплата R-0001 записана/);
-  assert.match(last(), /Долг после оплаты: 6,000,000 UZS/);
+  await webApp(deps, 2, { kind: 'payment', contract: 'S1', amount: 3000000, note: 'аванс 1', payee_name: 'Алишер', payee_phone: '+998901234567' });
+  assert.match(last(), /Оплата R-0001 по S1 записана/);
+  assert.match(last(), /Долг по договору после оплаты: 6,000,000 UZS/);
   assert.equal(receiptNo(1), 'R-0001');
 });
 
-test('a payment over the debt is held back until it is confirmed', async () => {
+test('a payment over the received amount is refused, even when confirmed', async () => {
   const { deps, last } = setup();
   await webApp(deps, 3, delivery({ amount: 1000000 }));
-  await webApp(deps, 2, { kind: 'payment', supplier: 'ООО Бетон', amount: 2000000 });
-  assert.match(last(), /больше долга/);
+  const pay = { kind: 'payment', contract: 'S1', payee_name: 'Алишер', payee_phone: '+998901234567' };
+  await webApp(deps, 2, { ...pay, amount: 2000000 });
+  assert.match(last(), /Оплата больше долга не принимается/);
+  await webApp(deps, 2, { ...pay, amount: 2000000, confirm: true });
+  assert.match(last(), /Оплата больше долга не принимается/);
   assert.equal(deps.db.paymentsOn(TODAY).length, 0);
-  await webApp(deps, 2, { kind: 'payment', supplier: 'ООО Бетон', amount: 2000000, confirm: true });
+  await webApp(deps, 2, { ...pay, amount: 1000000 });
   assert.equal(deps.db.paymentsOn(TODAY).length, 1);
+});
+
+test('no payment without a receipt on the contract', async () => {
+  const { deps, last } = setup();
+  await webApp(deps, 2, { kind: 'payment', contract: 'S1', amount: 100000, payee_name: 'Алишер', payee_phone: '+998901234567' });
+  assert.match(last(), /нет приёмки/);
+  assert.equal(deps.db.paymentsOn(TODAY).length, 0);
 });
 
 test('a payment to a supplier with no deliveries is refused', async () => {
   const { deps, last } = setup();
   await webApp(deps, 2, { kind: 'payment', supplier: 'Никто', amount: 100 });
-  assert.match(last(), /не найден/);
+  assert.match(last(), /только по договору/);
 });
 
 test('roles: a foreman cannot pay a supplier, an accountant cannot record a delivery', async () => {
