@@ -181,6 +181,38 @@ function parseItem(it) {
   return { name, unit, qty, unit_price: price, amount: Math.round(qty * price) };
 }
 
+// Receipt lot: one delivery note, several items. Price comes from the contract, so only name and quantity are sent.
+function parseReceiptLot(d, todayKey) {
+  const contract = typeof d.contract === 'string' && d.contract.trim() ? d.contract.trim().toUpperCase() : null;
+  const noteNo = typeof d.note_no === 'string' && NOTE_RE.test(d.note_no.trim()) ? d.note_no.trim() : null;
+  const day = checkDay(d.date, todayKey);
+  const note = d.note ? cleanText(d.note, 300) : '';
+  if (!contract || !noteNo || day === null || note === null) return null;
+  if (!Array.isArray(d.items) || !d.items.length || d.items.length > 50) return null;
+  const items = d.items.map(parseLineItem);
+  if (items.some((it) => it === null)) return null;
+  return { kind: 'delivery', lot: true, contract, note_no: noteNo, date: day, note, items, confirm: d.confirm === true };
+}
+
+// Work act with several lines: contract, lines (name and quantity), optional remark.
+function parseActLines(d) {
+  const code = typeof d.code === 'string' ? d.code.trim().toUpperCase() : '';
+  const text = d.text ? cleanText(d.text, 200) : '';
+  if (!isValidCode(code) || text === null) return null;
+  if (!Array.isArray(d.lines) || !d.lines.length || d.lines.length > 50) return null;
+  const lines = d.lines.map(parseLineItem);
+  if (lines.some((l) => l === null)) return null;
+  return { kind: 'act', lines: true, code, text, items: lines };
+}
+
+function parseLineItem(it) {
+  if (!it || typeof it !== 'object') return null;
+  const name = cleanText(it.item, 80);
+  const qty = parseQty(it.qty);
+  if (!name || qty === null) return null;
+  return { item: name, qty };
+}
+
 function parsePaymentData(d, todayKey) {
   const contract = typeof d.contract === 'string' && d.contract.trim() ? d.contract.trim().toUpperCase() : null;
   const supplier = d.supplier ? cleanText(d.supplier, 80) : null;
@@ -200,7 +232,9 @@ function parseWebAppData(raw, todayKey = '1970-01-01') {
   try { d = JSON.parse(raw); } catch { return null; }
   if (!d || typeof d !== 'object') return null;
   const kind = d.kind;
+  if (kind === 'delivery' && Array.isArray(d.items)) return parseReceiptLot(d, todayKey);
   if (kind === 'delivery') return parseDeliveryData(d, todayKey);
+  if (kind === 'act' && Array.isArray(d.lines)) return parseActLines(d);
   if (kind === 'payment') return parsePaymentData(d, todayKey);
   if (kind === 'contract') return parseContractData(d);
   if (kind === 'report') {
@@ -330,9 +364,9 @@ CREATE TABLE IF NOT EXISTS deliveries (
   delivered_on TEXT NOT NULL,
   duplicate_ok INTEGER NOT NULL DEFAULT 0,
   created_by INTEGER NOT NULL,
-  created_at TEXT NOT NULL,
-  UNIQUE(supplier_id, note_no)
+  created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS deliveries_note ON deliveries(supplier_id, note_no);
 -- Money paid to suppliers. Receipt number is derived from id (R-0001), signed by the supplier.
 CREATE TABLE IF NOT EXISTS supplier_payments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -378,6 +412,17 @@ CREATE TABLE IF NOT EXISTS contract_items (
   unit_price INTEGER NOT NULL,
   amount INTEGER NOT NULL
 );
+-- Work lines of an act: item, quantity, unit price from the contract.
+CREATE TABLE IF NOT EXISTS act_lines (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  act_id INTEGER NOT NULL REFERENCES acts(id),
+  contract_item_id INTEGER,
+  name TEXT NOT NULL,
+  unit TEXT NOT NULL,
+  qty REAL NOT NULL,
+  unit_price INTEGER NOT NULL,
+  amount INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at TEXT NOT NULL,
@@ -411,6 +456,28 @@ function openStore(file) {
   if (!spCols.includes('payee_phone')) db.exec('ALTER TABLE supplier_payments ADD COLUMN payee_phone TEXT');
   if (!contractCols.includes('phone')) db.exec('ALTER TABLE contracts ADD COLUMN phone TEXT');
   if (!contractCols.includes('doc_date')) db.exec('ALTER TABLE contracts ADD COLUMN doc_date TEXT');
+  if (!delCols.includes('contract_item_id')) db.exec('ALTER TABLE deliveries ADD COLUMN contract_item_id INTEGER');
+  const payCols = db.prepare('PRAGMA table_info(payments)').all().map((c) => c.name);
+  if (!payCols.includes('payee_name')) db.exec('ALTER TABLE payments ADD COLUMN payee_name TEXT');
+  if (!payCols.includes('payee_phone')) db.exec('ALTER TABLE payments ADD COLUMN payee_phone TEXT');
+
+  // Older databases had UNIQUE(supplier_id, note_no) on deliveries. Rebuild the table once so a note can hold several items.
+  const delSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='deliveries'").get()?.sql ?? '';
+  if (/UNIQUE\s*\(\s*supplier_id\s*,\s*note_no\s*\)/i.test(delSql)) {
+    db.exec(`CREATE TABLE deliveries_new (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+      material_id INTEGER NOT NULL REFERENCES materials(id),
+      qty REAL NOT NULL, unit TEXT NOT NULL DEFAULT '', amount INTEGER NOT NULL,
+      note_no TEXT NOT NULL, delivered_on TEXT NOT NULL, duplicate_ok INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER NOT NULL, created_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+      contract_id INTEGER, line_id INTEGER, contract_item_id INTEGER);
+      INSERT INTO deliveries_new (id,supplier_id,material_id,qty,unit,amount,note_no,delivered_on,duplicate_ok,created_by,created_at,note,contract_id,line_id,contract_item_id)
+        SELECT id,supplier_id,material_id,qty,unit,amount,note_no,delivered_on,duplicate_ok,created_by,created_at,note,contract_id,line_id,contract_item_id FROM deliveries;
+      DROP TABLE deliveries;
+      ALTER TABLE deliveries_new RENAME TO deliveries;
+      CREATE INDEX IF NOT EXISTS deliveries_note ON deliveries(supplier_id, note_no);`);
+  }
   const actCols = db.prepare('PRAGMA table_info(acts)').all().map((c) => c.name);
   if (!actCols.includes('paid_by')) db.exec('ALTER TABLE acts ADD COLUMN paid_by INTEGER');
   if (!actCols.includes('paid_at')) db.exec('ALTER TABLE acts ADD COLUMN paid_at TEXT');
@@ -437,6 +504,16 @@ function openStore(file) {
     },
     contractItems(contractId) {
       return q('SELECT * FROM contract_items WHERE contract_id=? ORDER BY id').all(contractId);
+    },
+    deliveredQtyOfItem(contractItemId) {
+      return q('SELECT COALESCE(SUM(qty),0) AS s FROM deliveries WHERE contract_item_id=?').get(contractItemId).s;
+    },
+    insertActLines(actId, lines) {
+      const ins = q('INSERT INTO act_lines (act_id,contract_item_id,name,unit,qty,unit_price,amount) VALUES (?,?,?,?,?,?,?)');
+      for (const l of lines) ins.run(actId, l.contract_item_id, l.name, l.unit, l.qty, l.unit_price, l.amount);
+    },
+    actLines(actId) {
+      return q('SELECT * FROM act_lines WHERE act_id=? ORDER BY id').all(actId);
     },
     rememberItem(name, kind, unit) {
       q('INSERT OR IGNORE INTO catalog_items (name,kind,unit,created_at) VALUES (?,?,?,?)').run(name, kind, unit, now());
@@ -537,10 +614,10 @@ function openStore(file) {
                 WHERE a.status='approved' AND a.paid_at IS NULL ORDER BY a.id`).all();
     },
 
-    createPayment({ contract_id, act_id = null, kind, amount, note, created_by }) {
-      const r = q(`INSERT INTO payments (contract_id,act_id,kind,amount,note,created_by,created_at)
-                   VALUES (?,?,?,?,?,?,?)`)
-        .run(contract_id, act_id, kind, amount, note, created_by, now());
+    createPayment({ contract_id, act_id = null, kind, amount, note, created_by, payee_name = null, payee_phone = null }) {
+      const r = q(`INSERT INTO payments (contract_id,act_id,kind,amount,note,created_by,created_at,payee_name,payee_phone)
+                   VALUES (?,?,?,?,?,?,?,?,?)`)
+        .run(contract_id, act_id, kind, amount, note, created_by, now(), payee_name, payee_phone);
       return Number(r.lastInsertRowid);
     },
     getPayment(id) {
@@ -621,10 +698,11 @@ function openStore(file) {
       return q('SELECT * FROM deliveries WHERE supplier_id=? AND delivered_on=? AND amount=?').all(supplierId, day, amount);
     },
     insertDelivery(row) {
-      return Number(q(`INSERT INTO deliveries (supplier_id,material_id,qty,unit,amount,note_no,delivered_on,duplicate_ok,created_by,created_at,note,contract_id,line_id)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      return Number(q(`INSERT INTO deliveries (supplier_id,material_id,qty,unit,amount,note_no,delivered_on,duplicate_ok,created_by,created_at,note,contract_id,line_id,contract_item_id)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(row.supplier_id, row.material_id, row.qty, row.unit, row.amount, row.note_no, row.delivered_on,
-          row.duplicate_ok, row.created_by, now(), row.note ?? '', row.contract_id ?? null, row.line_id ?? null).lastInsertRowid);
+          row.duplicate_ok, row.created_by, now(), row.note ?? '', row.contract_id ?? null, row.line_id ?? null,
+          row.contract_item_id ?? null).lastInsertRowid);
     },
     deliveriesOn(day) {
       return q(`SELECT d.*, s.name AS supplier, m.name AS material, c.code AS contract_code FROM deliveries d
@@ -1087,6 +1165,147 @@ async function saveDelivery(deps, msg, role, f) {
     `Долг поставщику: ${money(bal.received - bal.paid, cur)}${extraText}`);
 }
 
+const fmtQty = (n) => String(Math.round(n * 1000) / 1000).replace('.', ',');
+const findItem = (items, name) => items.find((c) => c.name.toLowerCase() === name.toLowerCase()) ?? null;
+
+// Payment checks for an act. Returns the refusal text, or null when the act may be paid by this user.
+function actPayBlock(deps, act, userId, role) {
+  if (!can(role, 'payment.add')) return 'Оплачивать может только бухгалтер или контролёр.';
+  if (!act) return 'Акт не найден.';
+  if (act.paid_at) return 'Уже оплачено.';
+  if (!act.confirmed_at) return 'Нет подтверждения прораба. Оплата запрещена.';
+  if (act.status !== 'approved' || !act.decided_by) return 'Нет утверждения администратора. Оплата запрещена.';
+  // Approver and payer must be different people.
+  if (userId === act.decided_by) return 'Оплату не может провести тот же, кто утвердил акт.';
+  return null;
+}
+
+// Second step of paying an act: the payee's name and phone, typed after the pay button.
+async function completeActPayment(deps, chatId, userId, role, actId, payText) {
+  const reply = (t) => deps.tg.sendMessage(chatId, t);
+  const parts = payText.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
+  const payeeName = parts[0] ? cleanText(parts[0], 80) : null;
+  const payeePhone = parts[1] ? cleanText(parts[1], 30) : null;
+  if (!payeeName || !payeePhone || (payeePhone.match(/\d/g) ?? []).length < 7) {
+    payFlows.set(userId, { actId });
+    return reply('Формат: исм, телефон. Например: Алишер Каримов, +998901234567. Бекор қилиш: /cancel');
+  }
+  payFlows.delete(userId);
+  const { db } = deps;
+  const act = db.getAct(actId);
+  const err = actPayBlock(deps, act, userId, role);
+  if (err) return reply(err);
+  const contract = db.getContractById(act.contract_id);
+  if (!db.markActPaid(actId, userId)) return reply('Оплата не записана. Проверьте статус акта.');
+  const payId = db.createPayment({
+    contract_id: contract.id, act_id: actId, kind: 'act', amount: act.amount,
+    note: `Act #${actId}: ${act.description}`, created_by: userId, payee_name: payeeName, payee_phone: payeePhone,
+  });
+  db.audit(userId, 'act.pay', `#${actId} payment #${payId} to ${payeeName}`);
+  const status = await syncPayment(deps, payId);
+  await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contract.code} оплачен. МойСклад: ${status}.`).catch(() => {});
+  return reply(`Акт #${actId} по ${contract.code} оплачен: ${money(act.amount, deps.cfg.currency)}.\n` +
+    `Получил: ${payeeName}, тел. ${payeePhone}. МойСклад: ${status}.`);
+}
+
+// Receipt of a lot: one delivery note, several items. Price from the contract. Over the agreed quantity:
+// warn, then (on confirm) add an extra line per item and raise the contract total.
+async function saveReceiptLot(deps, msg, role, f) {
+  const chat = msg.chat.id;
+  const reply = (text) => deps.tg.sendMessage(chat, text);
+  const { db, cfg } = deps;
+  const cur = cfg.currency;
+  if (!can(role, 'delivery.add')) return reply('Нет доступа.');
+  if (db.dayClose(f.date)) return reply(`День ${f.date} уже закрыт. Запись в закрытый день не принимается. Обратитесь к бухгалтеру.`);
+  const contract = db.getContract(f.contract);
+  if (!contract) return reply('Поставку записывают к договору на поставку материалов. Выберите договор.');
+  if (contract.type !== 'supply') {
+    return reply(`Договор ${contract.code} — на услуги. Поставку можно записать только к договору на поставку материалов.`);
+  }
+  if (contract.status !== 'active') return reply(contractNotActiveText(contract));
+  const supplier = db.findSupplierById(contract.supplier_id);
+  if (db.findDeliveryNote(supplier.id, f.note_no)) {
+    return reply(`Накладная ${f.note_no} от ${supplier.name} уже внесена. Повторно записать нельзя.`);
+  }
+
+  const citems = db.contractItems(contract.id);
+  if (!citems.length) return reply(`В договоре ${contract.code} нет позиций. Сначала добавьте позиции в договор.`);
+  const plan = [];
+  for (const it of f.items) {
+    const base = findItem(citems, it.item);
+    if (!base) return reply(`В договоре ${contract.code} нет позиции «${it.item}». Выберите позицию из списка договора.`);
+    const remaining = Math.max(base.qty - db.deliveredQtyOfItem(base.id), 0);
+    const over = Math.max(it.qty - remaining, 0);
+    plan.push({ base, qty: it.qty, remaining, over });
+  }
+  const overs = plan.filter((p) => p.over > 0);
+  if (overs.length && !f.confirm) {
+    return reply(`Поставка больше договора ${contract.code}:\n` +
+      overs.map((p) => `• ${p.base.name}: остаток ${fmtQty(p.remaining)} ${p.base.unit}, поставка ${fmtQty(p.qty)}, сверх ${fmtQty(p.over)} ${p.base.unit}`).join('\n') +
+      '\nЕсли верно, отправьте форму снова с подтверждением: добавятся доп. строки, сумма договора вырастет.');
+  }
+
+  const rows = [];
+  const extras = [];
+  for (const p of plan) {
+    let lineId = null;
+    if (p.over > 0) {
+      const ref = db.lastLineNamed(contract.id, p.base.name);
+      const extraAmount = Math.round(p.over * p.base.unit_price);
+      lineId = db.insertContractLine({ contract_id: contract.id, name: p.base.name, amount: extraAmount, ref_line_id: ref?.id ?? null, created_day: f.date });
+      db.addContractTotal(contract.id, extraAmount);
+      extras.push(`доп. строка #${lineId} «${p.base.name}» на ${money(extraAmount, cur)}${ref ? ` (к строке #${ref.id})` : ''}`);
+    }
+    const mat = db.findMaterial(p.base.name);
+    const materialId = mat ? mat.id : db.insertMaterial(p.base.name, null);
+    const amount = Math.round(p.qty * p.base.unit_price);
+    const id = db.insertDelivery({
+      supplier_id: supplier.id, material_id: materialId, qty: p.qty, unit: p.base.unit, amount,
+      note_no: f.note_no, delivered_on: f.date, duplicate_ok: p.over > 0 ? 1 : 0, created_by: msg.from.id,
+      note: f.note, contract_id: contract.id, line_id: lineId, contract_item_id: p.base.id,
+    });
+    rows.push({ id, name: p.base.name, qty: p.qty, unit: p.base.unit, price: p.base.unit_price, amount });
+  }
+  const total = rows.reduce((sum, r) => sum + r.amount, 0);
+  db.audit(msg.from.id, 'receipt.lot', `${contract.code} ${f.note_no} ${rows.length} items ${total}`);
+  const bal = db.supplierBalances().find((x) => x.id === supplier.id);
+  return reply(`Накладная ${f.note_no} записана по ${contract.code} (${supplier.name}), позиций: ${rows.length}.\n` +
+    rows.map((r) => `• ${r.name}: ${fmtQty(r.qty)} ${r.unit} × ${money(r.price, cur)} = ${money(r.amount, cur)}`).join('\n') +
+    `\nИтого по накладной: ${money(total, cur)}\nДолг поставщику: ${money(bal.received - bal.paid, cur)}` +
+    (extras.length ? `\nДоп. строки договора: ${extras.join('; ')}. Сумма договора ${contract.code}: ${money(db.getContractById(contract.id).total, cur)}.` : ''));
+}
+
+// Work act with several lines. Unit price comes from the contract. Over budget: warning, as for one-line acts.
+async function saveActLines(deps, msg, role, f) {
+  const chat = msg.chat.id;
+  const reply = (text) => deps.tg.sendMessage(chat, text);
+  const { db, cfg } = deps;
+  const cur = cfg.currency;
+  if (!can(role, 'act.submit')) return reply('Нет доступа.');
+  const c = db.getContract(f.code);
+  if (!c) return reply(`Договор ${f.code} не найден.`);
+  if (c.status !== 'active') return reply(contractNotActiveText(c));
+  if (c.type === 'supply') return reply(`Договор ${c.code} — на поставку материалов. Акты бывают только по договорам на услуги.`);
+  const citems = db.contractItems(c.id);
+  const lines = [];
+  for (const ln of f.items) {
+    const base = findItem(citems, ln.item);
+    if (!base) return reply(`В договоре ${c.code} нет работы «${ln.item}». Выберите работу из списка договора.`);
+    lines.push({ base, qty: ln.qty, amount: Math.round(ln.qty * base.unit_price) });
+  }
+  const amount = lines.reduce((sum, l) => sum + l.amount, 0);
+  const summary = lines.map((l) => `${l.base.name} ${fmtQty(l.qty)} ${l.base.unit}`).join('; ') + (f.text ? `. ${f.text}` : '');
+  const id = db.createAct({ contract_id: c.id, description: summary.slice(0, 300), amount, photo_file_id: null, submitted_by: msg.from.id });
+  db.insertActLines(id, lines.map((l) => ({
+    contract_item_id: l.base.id, name: l.base.name, unit: l.base.unit, qty: l.qty, unit_price: l.base.unit_price, amount: l.amount,
+  })));
+  db.audit(msg.from.id, 'act.submit', `#${id} ${c.code} ${amount} ${lines.length} lines`);
+  await notifyForemenOfAct(deps, db.getAct(id), c);
+  const budget = checkBudget(c.total, db.spent(c.id), amount);
+  const warn = budget.ok ? '' : '\nВнимание: сумма больше остатка бюджета. Сначала администратор должен повысить бюджет.';
+  return reply(`Акт #${id} по ${c.code} на ${money(amount, cur)} (${lines.length} поз.) создан. Прораб должен подтвердить выполнение, потом акт уйдёт администратору.${warn}`);
+}
+
 // Payment to a supplier. Gets a receipt number. Warns if it is over the debt or a possible duplicate.
 async function savePayment(deps, msg, role, f) {
   const chat = msg.chat.id;
@@ -1228,6 +1447,7 @@ function holdersOf(cfg, perm) {
 
 // "Новый договор" step-by-step entry. Kept in memory: a restart cancels an unfinished entry.
 const contractFlows = new Map(); // userId -> { index, data }
+const payFlows = new Map(); // userId -> { actId }: waiting for the payee of an act payment
 const CONTRACT_STEPS = [
   { key: 'code', ask: 'Введите код договора (например K1):' },
   { key: 'name', ask: 'Введите название договора:' },
@@ -1353,6 +1573,10 @@ function menuKeyboard(role, deps, allContracts) {
   const listOf = (rows) => rows.map((c) => `${c.code}|${c.name}`).join(';').slice(0, 1500);
   const serviceParam = listOf(contracts.filter((c) => c.type !== 'supply'));
   const supplyParam = listOf(contracts.filter((c) => c.type === 'supply'));
+  // Items of each contract with its unit and agreed price: CODE|item|unit|price
+  const itemsOf = (type) => contracts.filter((c) => c.type === type)
+    .flatMap((c) => deps.db.contractItems(c.id).map((it) => `${c.code}|${it.name}|${it.unit}|${it.unit_price}`))
+    .join(';').slice(0, 1500);
   // Colors (Bot API 9.4 "style"): primary = blue, success = green, danger = red.
   const appBtn = (label, kind, style, extra = {}) => ({
     text: label,
@@ -1364,6 +1588,7 @@ function menuKeyboard(role, deps, allContracts) {
   if (base && kinds.length) {
     rows.push([appBtn('Бош саҳифа', 'home', 'primary', {
       k: kinds.join(','), c: contractParam, r: reportParam, sv: serviceParam, sp: supplyParam,
+      ws: itemsOf('supply'), wv: itemsOf('service'),
       ci: listParam(deps.db.listCatalogNames()),
       s: listParam(deps.db.listSupplierNames()), m: listParam(deps.db.listMaterialNames()),
     })]);
@@ -1371,11 +1596,11 @@ function menuKeyboard(role, deps, allContracts) {
   if (base && can(role, 'contract.propose')) {
     rows.push([appBtn('Янги шартнома', 'contract', 'primary', { ci: listParam(deps.db.listCatalogNames()) })]);
   }
-  if (base && can(role, 'act.submit')) rows.push([appBtn('Новый акт', 'act', 'primary', { sv: serviceParam })]);
+  if (base && can(role, 'act.submit')) rows.push([appBtn('Новый акт', 'act', 'primary', { sv: serviceParam, wv: itemsOf('service') })]);
   if (base && can(role, 'act.submit')) rows.push([appBtn('Отчёт за день', 'report', 'success', { c: reportParam })]);
   if (base && can(role, 'delivery.add')) {
     rows.push([appBtn('Поставка материалов', 'delivery', 'success', {
-      sp: supplyParam, m: listParam(deps.db.listMaterialNames()),
+      sp: supplyParam, ws: itemsOf('supply'),
     })]);
   }
   if (base && can(role, 'expense.add')) rows.push([appBtn('Новый расход', 'expense', 'danger', { c: contractParam })]);
@@ -1429,15 +1654,20 @@ async function handleUpdate(update, deps) {
     const f = parseWebAppData(msg.web_app_data.data, localDayKey(new Date(), deps.cfg.timeZone));
     if (!f) return reply('Данные формы не прошли проверку. Проверьте поля и заполните форму заново.');
     if (f.kind === 'report') return saveReport(deps, msg, role, f);
+    if (f.kind === 'delivery' && f.lot) return saveReceiptLot(deps, msg, role, f);
     if (f.kind === 'delivery') return saveDelivery(deps, msg, role, f);
+    if (f.kind === 'act' && f.lines) return saveActLines(deps, msg, role, f);
     if (f.kind === 'payment') return savePayment(deps, msg, role, f);
     if (f.kind === 'contract') return saveContract(deps, chatId, msg.from.id, role, f);
     msg = { ...msg, web_app_data: undefined, text: `/${f.kind} ${f.code} ${f.amount} ${f.text}`, caption: undefined };
     return handleUpdate({ message: msg }, deps);
   }
 
+  if (payFlows.has(msg.from.id) && msg.text && !msg.text.trim().startsWith('/')) {
+    return completeActPayment(deps, chatId, msg.from.id, role, payFlows.get(msg.from.id).actId, msg.text.trim());
+  }
   const text = (msg.text ?? msg.caption ?? '').trim();
-  if (text.startsWith('/')) contractFlows.delete(msg.from.id); // a command cancels an unfinished contract
+  if (text.startsWith('/')) { contractFlows.delete(msg.from.id); payFlows.delete(msg.from.id); } // a command cancels an unfinished entry
   else if (contractFlows.has(msg.from.id)) return contractFlowStep(deps, chatId, msg.from.id, role, text);
   const m = text.match(/^\/(\w+)(?:@\w+)?\s*([\s\S]*)$/);
   if (!m) return sendMenu(chatId, role, deps); // любое обычное сообщение показывает кнопки
@@ -1625,25 +1855,13 @@ async function handleCallback(cb, deps) {
   }
   if (kind === 'pay') {
     if (action !== 'pay') return answer('Неизвестное действие');
-    if (!can(role, 'payment.add')) return answer('Оплачивать может только бухгалтер.', true);
     const actId = Number(idStr);
-    const act = deps.db.getAct(actId);
-    if (!act) return answer('Акт не найден.', true);
-    if (act.paid_at) return answer('Уже оплачено.', true);
-    if (!act.confirmed_at) return answer('Нет подтверждения прораба. Оплата запрещена.', true);
-    if (act.status !== 'approved' || !act.decided_by) return answer('Нет утверждения администратора. Оплата запрещена.', true);
-    // Step 3 must be a different person from step 2.
-    if (cb.from.id === act.decided_by) return answer('Оплату не может провести тот же, кто утвердил акт.', true);
-    const contract = deps.db.getContractById(act.contract_id);
-    if (!deps.db.markActPaid(actId, cb.from.id)) return answer('Оплата не записана. Проверьте статус акта.', true);
-    const payId = deps.db.createPayment({
-      contract_id: contract.id, act_id: actId, kind: 'act', amount: act.amount,
-      note: `Act #${actId}: ${act.description}`, created_by: cb.from.id,
-    });
-    deps.db.audit(cb.from.id, 'act.pay', `#${actId} payment #${payId}`);
-    const status = await syncPayment(deps, payId);
-    await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contract.code} оплачен. МойСклад: ${status}.`).catch(() => {});
-    return answer(`Оплачено. МойСклад: ${status}`);
+    const err = actPayBlock(deps, deps.db.getAct(actId), cb.from.id, role);
+    if (err) return answer(err, true);
+    payFlows.set(cb.from.id, { actId });
+    await answer('Кимга тўланганини ёзинг');
+    return deps.tg.sendMessage(cb.message.chat.id,
+      `Акт #${actId}: ${money(deps.db.getAct(actId).amount, deps.cfg.currency)}.\nКимга тўланди? Ёзинг: исм, телефон\nНамуна: Алишер Каримов, +998901234567\nБекор қилиш: /cancel`);
   }
   if (kind !== 'act') return answer('Неизвестное действие');
   const actId = Number(idStr);

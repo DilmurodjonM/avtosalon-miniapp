@@ -110,17 +110,15 @@
   <select id="supplierSel" hidden></select>
 </div>
 
-<div class="card" id="materialBlock" hidden>
-  <div class="label">Материал</div>
-  <input id="material" list="mList" autocomplete="off" placeholder="масалан, цемент М500">
-  <datalist id="mList"></datalist>
-  <div class="label">Аналог (фақат бошқа материал ўрнига бўлса)</div>
-  <input id="analog" list="mList" autocomplete="off" placeholder="асосий материал, бўлмаса бўш қолдиринг">
-  <div class="label">Ўлчов бирлиги ва миқдор</div>
-  <div class="pair">
-    <select id="unit"></select>
-    <input id="qty" inputmode="decimal" autocomplete="off" placeholder="масалан, 12,5">
-  </div>
+<div class="card" id="lotBlock" hidden>
+  <div class="label" id="lotLabel">Келган позициялар (шартномадан)</div>
+  <div id="lotItems"></div>
+  <button type="button" class="secondary" id="addLot">+ Позиция қўшиш</button>
+  <div class="label">Жами (ҳисобланган)</div>
+  <div class="total" id="lotTotal">—</div>
+</div>
+
+<div class="card" id="noteBlock" hidden>
   <div class="label">Накладной рақами (қоғоздан; ёзилмаса қабул қилинмайди)</div>
   <input id="noteNo" autocomplete="off" placeholder="масалан, 0457">
 </div>
@@ -176,7 +174,6 @@
     return { code: s.slice(0, i), name: s.slice(i + 1) };
   });
   const suppliers = (params.get('s') || '').split(';').filter(Boolean);
-  const materials = (params.get('m') || '').split(';').filter(Boolean);
   const catalog = (params.get('ci') || '').split(';').filter(Boolean);
   // Ўлчов бирликлари: fixed list, so the form uses a dropdown.
   const UNITS = ['дона', 'кг', 'т', 'м³', 'м²', 'м', 'л', 'қоп', 'рулон'];
@@ -240,10 +237,10 @@
 
   // Which blocks each form shows.
   const layout = {
-    act:      { contract: 1, amount: 1, text: 1 },
+    act:      { contract: 1, lot: 1, text: 1 },
     expense:  { contract: 1, amount: 1, text: 1 },
     report:   { contract: 1, workers: 1, text: 1 },
-    delivery: { contract: 1, material: 1, amount: 1, date: 1, text: 1, confirm: 1 },
+    delivery: { contract: 1, lot: 1, noteNo: 1, date: 1, text: 1, confirm: 1 },
     payment:  { contract: 1, amount: 1, date: 1, text: 1, payee: 1, confirm: 1 },
     contract: { contractFields: 1, text: 1 },
   }[kind];
@@ -252,7 +249,8 @@
   show('payeeBlock', !!layout.payee);
   show('workersBlock', !!layout.workers);
   show('supplierBlock', !!layout.supplier);
-  show('materialBlock', !!layout.material);
+  show('lotBlock', !!layout.lot);
+  show('noteBlock', !!layout.noteNo);
   show('amountBlock', !!layout.amount);
   show('dateBlock', !!layout.date);
   show('textBlock', !!layout.text);
@@ -273,9 +271,7 @@
   $('day').min = iso(new Date(now.getTime() - 30 * 86400000));
 
   suppliers.forEach(name => { if (kind !== 'payment') $('sList').appendChild(new Option(name, name)); });
-  materials.forEach(name => $('mList').appendChild(new Option(name, name)));
   catalog.forEach(name => $('iList').appendChild(new Option(name, name)));
-  UNITS.forEach(u => $('unit').appendChild(new Option(u, u)));
   [['service', 'Хизматлар (актлар)'], ['supply', 'Қурилиш материалларини етказиб бериш']]
     .forEach(([v, t]) => $('ctype').appendChild(new Option(t, v)));
 
@@ -289,6 +285,7 @@
     b.onclick = () => {
       chosen = c.code;
       document.querySelectorAll('.opt').forEach(x => x.classList.toggle('on', x === b));
+      if (lotGroup) lotGroup.reset();
       check();
     };
     $('contracts').appendChild(b);
@@ -311,8 +308,7 @@
     $('amount').value = digits ? fmt(digits) : '';
     check();
   });
-  ['material', 'analog', 'qty', 'noteNo', 'text', 'ccontractor', 'cphone', 'pname', 'pphone'].forEach(id => $(id).addEventListener('input', check));
-  $('unit').addEventListener('change', check);
+  ['noteNo', 'text', 'ccontractor', 'cphone', 'pname', 'pphone'].forEach(id => $(id).addEventListener('input', check));
   $('day').addEventListener('change', check);
   $('confirm').addEventListener('change', check);
   $('ctype').addEventListener('change', () => {
@@ -369,6 +365,72 @@
     refreshTotals();
   }
   $('addItem').onclick = () => { addItemRow(); check(); };
+  // Receiving and service acts: rows of items from the chosen contract. Unit and price come from the contract.
+  const contractItems = key => (params.get(key) || '').split(';').filter(Boolean).map(s => {
+    const [code, name, unit, price] = s.split('|');
+    return { code, name, unit, price: Number(price) };
+  });
+  let lotGroup = null;
+  function makeLotGroup(source) {
+    const rows = [];
+    const list = $('lotItems');
+    const available = () => source.filter(it => it.code === chosen);
+    function fillOptions(r) {
+      const cur = r.sel.value;
+      r.sel.innerHTML = '';
+      available().forEach(it => r.sel.appendChild(new Option(`${it.name} · ${it.unit} · ${fmt(String(it.price))}`, it.name)));
+      if (available().some(it => it.name === cur)) r.sel.value = cur;
+    }
+    function refresh() {
+      let t = 0;
+      rows.forEach(r => {
+        const it = available().find(x => x.name === r.sel.value);
+        const q = parseQ(r.qty.value);
+        const v = it && q !== null ? Math.round(q * it.price) : 0;
+        r.sum.textContent = v ? fmt(String(v)) + ' UZS' : '';
+        t += v;
+      });
+      $('lotTotal').textContent = t ? fmt(String(t)) + ' UZS' : '—';
+    }
+    function add() {
+      const wrap = document.createElement('div');
+      wrap.className = 'itemrow';
+      const sel = document.createElement('select');
+      const qty = document.createElement('input'); qty.inputMode = 'decimal'; qty.autocomplete = 'off'; qty.placeholder = 'миқдор';
+      const sum = document.createElement('div'); sum.className = 'rowsum';
+      const line = document.createElement('div'); line.className = 'line2';
+      line.append(qty, sum);
+      const rm = document.createElement('button'); rm.type = 'button'; rm.textContent = 'Ўчириш';
+      const rec = { sel, qty, sum };
+      rows.push(rec);
+      fillOptions(rec);
+      sel.addEventListener('change', () => { refresh(); check(); });
+      qty.addEventListener('input', () => { refresh(); check(); });
+      rm.onclick = () => { wrap.remove(); rows.splice(rows.indexOf(rec), 1); refresh(); check(); };
+      wrap.append(sel, line, rm);
+      list.appendChild(wrap);
+      refresh();
+    }
+    function collect() {
+      if (!rows.length) return { error: 'Камида битта позиция қўшинг.' };
+      const items = [];
+      for (const r of rows) {
+        if (!r.sel.value) return { error: 'Позицияни танланг.' };
+        if (parseQ(r.qty.value) === null) return { error: `«${r.sel.value}»: миқдорни киритинг (нолдан катта).` };
+        items.push({ item: r.sel.value, qty: r.qty.value.trim() });
+      }
+      return { items };
+    }
+    function reset() { rows.forEach(fillOptions); refresh(); }
+    $('addLot').onclick = () => { add(); check(); };
+    return { add, collect, reset };
+  }
+  if (kind === 'delivery' || kind === 'act') {
+    lotGroup = makeLotGroup(kind === 'act' ? contractItems('wv') : contractItems('ws'));
+    $('lotLabel').textContent = kind === 'act' ? 'Бажарилган ишлар (шартномадан)' : 'Келган позициялар (шартномадан)';
+    lotGroup.add();
+  }
+
   function amountValue() {
     const n = Number($('amount').value.replace(/\s/g, ''));
     return Number.isSafeInteger(n) && n > 0 ? n : null;
@@ -376,12 +438,6 @@
   function workersValue() {
     const v = $('workers').value.trim();
     return /^\d{1,3}$/.test(v) ? Number(v) : null;
-  }
-  function qtyValue() {
-    const v = $('qty').value.trim().replace(',', '.');
-    if (!/^\d+(\.\d{1,3})?$/.test(v)) return null;
-    const n = Number(v);
-    return n > 0 && n <= 1e9 ? n : null;
   }
 
   function check() {
@@ -411,18 +467,21 @@
       return { payload: { kind, type: $('ctype').value, contractor, phone, items, due_date: $('cdue').value, note: text } };
     }
     if (kind === 'delivery') {
-      const material = clean($('material').value);
       const noteNo = clean($('noteNo').value);
       if (!chosen) return { error: 'Шартномани танланг (етказиб бериш).' };
-      if (!material) return { error: 'Материални киритинг.' };
-      if (qtyValue() === null) return { error: 'Миқдорни киритинг (нолдан катта).' };
-      if (amountValue() === null) return { error: 'Суммани бутун сон билан киритинг.' };
+      const got = lotGroup.collect();
+      if (got.error) return got;
       if (!noteNo) return { error: 'Накладной рақамини киритинг. Ёзилмаса поставка қабул қилинмайди.' };
       return { payload: {
-        kind, contract: chosen, material, analog: clean($('analog').value), unit: $('unit').value,
-        qty: $('qty').value.trim(), amount: amountValue(), note_no: noteNo,
-        date: $('day').value, note: text, confirm: $('confirm').checked,
+        kind, contract: chosen, note_no: noteNo, date: $('day').value, note: text,
+        confirm: $('confirm').checked, items: got.items,
       } };
+    }
+    if (kind === 'act') {
+      if (!chosen) return { error: 'Шартномани танланг.' };
+      const got = lotGroup.collect();
+      if (got.error) return got;
+      return { payload: { kind, code: chosen, text, lines: got.items } };
     }
     if (kind === 'payment') {
       if (!chosen) return { error: 'Шартномани танланг.' };

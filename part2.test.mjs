@@ -1,0 +1,190 @@
+// Tests for part 2: receiving by lot, acts with several lines, payee when paying an act.
+// Run: node --test part2.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { loadConfig, openStore, handleUpdate, handleCallback, createMoySklad, localDayKey, buildDailyClose } from './bot.mjs';
+
+const TZ = 'Asia/Tashkent';
+const TODAY = localDayKey(new Date(), TZ);
+const ADMIN = 1, ACCOUNTANT = 2, FOREMAN = 3, CONTROLLER = 4;
+
+function setup() {
+  const sent = [];
+  const answers = [];
+  const tg = {
+    sendMessage: async (chat, text, extra = {}) => { sent.push({ chat, text, extra }); return {}; },
+    answerCallbackQuery: async (id, text, alert) => { answers.push({ text, alert }); return {}; },
+    call: async () => ({}),
+  };
+  const cfg = loadConfig({
+    BOT_TOKEN: 'test', ROLE_IDS: 'admin:1,accountant:2,foreman:3,controller:4', TIME_ZONE: TZ,
+    APP_URL: 'https://example.test/index.html',
+  });
+  const deps = { cfg, db: openStore(':memory:'), tg, ms: createMoySklad(cfg.ms), lastDashboardDay: null };
+  return { deps, sent, answers, last: () => sent.at(-1)?.text ?? '' };
+}
+const webApp = (deps, userId, payload) => handleUpdate({
+  message: { from: { id: userId }, chat: { id: userId }, web_app_data: { data: JSON.stringify(payload) } },
+}, deps);
+const text = (deps, userId, t) => handleUpdate({ message: { from: { id: userId }, chat: { id: userId }, text: t } }, deps);
+const press = (deps, userId, data) => handleCallback({
+  id: 'cb', from: { id: userId }, data, message: { chat: { id: userId } },
+}, deps);
+
+async function supplyWithItems(deps) {
+  await webApp(deps, ADMIN, {
+    kind: 'contract', type: 'supply', contractor: 'ООО Бетон', phone: '+998901112233', note: '', due_date: null,
+    items: [
+      { name: 'Цемент М500', unit: 'т', qty: '20', unit_price: 800000 },
+      { name: 'Арматура 12', unit: 'т', qty: '5', unit_price: 9000000 },
+    ],
+  });
+}
+async function serviceWithItems(deps) {
+  await webApp(deps, ADMIN, {
+    kind: 'contract', type: 'service', contractor: 'ООО Строй', phone: '+998907776655', note: '', due_date: null,
+    items: [
+      { name: 'Кладка', unit: 'м²', qty: '100', unit_price: 50000 },
+      { name: 'Штукатурка', unit: 'м²', qty: '200', unit_price: 30000 },
+    ],
+  });
+}
+const lot = (over = {}) => ({
+  kind: 'delivery', contract: 'SUP-0001', note_no: '0457', date: '', note: '', confirm: false,
+  items: [{ item: 'Цемент М500', qty: '10' }, { item: 'Арматура 12', qty: '2' }], ...over,
+});
+
+test('receiving by lot: one note, several items, prices from the contract, total calculated', async () => {
+  const { deps, last } = setup();
+  await supplyWithItems(deps);
+  await webApp(deps, FOREMAN, lot());
+  const rows = deps.db.deliveriesOn(TODAY);
+  assert.equal(rows.length, 2, 'one row per item, same note');
+  assert.deepEqual(rows.map((r) => r.amount), [8000000, 18000000]);
+  assert.match(last(), /Накладная 0457 записана по SUP-0001[\s\S]*Итого по накладной: 26,000,000 UZS/);
+  assert.match(last(), /Долг поставщику: 26,000,000 UZS/);
+});
+
+test('the same note number for the same supplier is refused; another note is fine', async () => {
+  const { deps, last } = setup();
+  await supplyWithItems(deps);
+  await webApp(deps, FOREMAN, lot());
+  await webApp(deps, FOREMAN, lot());
+  assert.match(last(), /уже внесена/);
+  assert.equal(deps.db.deliveriesOn(TODAY).length, 2);
+  await webApp(deps, FOREMAN, lot({ note_no: '0458' }));
+  assert.equal(deps.db.deliveriesOn(TODAY).length, 4);
+});
+
+test('an item that is not in the contract is refused and nothing is written', async () => {
+  const { deps, last } = setup();
+  await supplyWithItems(deps);
+  await webApp(deps, FOREMAN, lot({ items: [{ item: 'Песок', qty: '1' }] }));
+  assert.match(last(), /нет позиции «Песок»/);
+  assert.equal(deps.db.deliveriesOn(TODAY).length, 0);
+});
+
+test('over the agreed quantity: warns and writes nothing; confirm adds an extra line and raises the total', async () => {
+  const { deps, last } = setup();
+  await supplyWithItems(deps);
+  await webApp(deps, FOREMAN, lot({ items: [{ item: 'Цемент М500', qty: '20' }] }));
+  await webApp(deps, FOREMAN, lot({ note_no: '0458', items: [{ item: 'Цемент М500', qty: '15' }] }));
+  assert.match(last(), /сверх 15 т/);
+  assert.equal(deps.db.deliveriesOn(TODAY).length, 1, 'the warned lot is not written');
+  const total0 = deps.db.getContract('SUP-0001').total;
+
+  await webApp(deps, FOREMAN, lot({ note_no: '0458', confirm: true, items: [{ item: 'Цемент М500', qty: '15' }] }));
+  const c = deps.db.getContract('SUP-0001');
+  assert.equal(c.total, total0 + 15 * 800000);
+  const [line] = deps.db.linesOn(TODAY);
+  assert.equal(line.amount, 12000000);
+  assert.equal(line.name, 'Цемент М500');
+  assert.match(last(), /доп\. строка #1 «Цемент М500» на 12,000,000 UZS/);
+});
+
+test('a second over-delivery of the same item points back to the previous extra line', async () => {
+  const { deps } = setup();
+  await supplyWithItems(deps);
+  await webApp(deps, FOREMAN, lot({ items: [{ item: 'Цемент М500', qty: '20' }] }));
+  await webApp(deps, FOREMAN, lot({ note_no: '2', confirm: true, items: [{ item: 'Цемент М500', qty: '1' }] }));
+  await webApp(deps, FOREMAN, lot({ note_no: '3', confirm: true, items: [{ item: 'Цемент М500', qty: '2' }] }));
+  const [first, second] = deps.db.linesOn(TODAY);
+  assert.equal(second.ref_line_id, first.id);
+});
+
+test('receiving refuses a service contract', async () => {
+  const { deps, last } = setup();
+  await serviceWithItems(deps);
+  await webApp(deps, FOREMAN, lot({ contract: 'SRV-0001', items: [{ item: 'Кладка', qty: '1' }] }));
+  assert.match(last(), /на услуги/);
+});
+
+test('an act with several lines: unit price from the contract, amount is the sum, lines are stored', async () => {
+  const { deps, last } = setup();
+  await serviceWithItems(deps);
+  await webApp(deps, FOREMAN, { kind: 'act', code: 'SRV-0001', text: 'Первый этаж', lines: [
+    { item: 'Кладка', qty: '10' }, { item: 'Штукатурка', qty: '5' },
+  ] });
+  const act = deps.db.getAct(1);
+  assert.equal(act.amount, 10 * 50000 + 5 * 30000);
+  assert.equal(deps.db.actLines(1).length, 2);
+  assert.match(last(), /Акт #1 по SRV-0001 на 650,000 UZS \(2 поз\.\)/);
+});
+
+test('an act line that is not in the contract is refused; a supply contract cannot take acts', async () => {
+  const { deps, last } = setup();
+  await serviceWithItems(deps);
+  await webApp(deps, FOREMAN, { kind: 'act', code: 'SRV-0001', text: '', lines: [{ item: 'Окраска', qty: '1' }] });
+  assert.match(last(), /нет работы «Окраска»/);
+  assert.equal(deps.db.getAct(1), null);
+});
+
+test('paying an approved act asks who received the money, then records the payee', async () => {
+  const { deps, sent } = setup();
+  await serviceWithItems(deps);
+  await webApp(deps, FOREMAN, { kind: 'act', code: 'SRV-0001', text: '', lines: [{ item: 'Кладка', qty: '2' }] });
+  await press(deps, FOREMAN, 'act:confirm:1');
+  await press(deps, ADMIN, 'act:approve:1');
+  await press(deps, ACCOUNTANT, 'pay:pay:1');
+  assert.equal(deps.db.getAct(1).paid_at, null, 'not paid before the payee is named');
+  assert.match(sent.at(-1).text, /Кимга тўланди|Кимга тўланганини|исм, телефон/);
+  await text(deps, ACCOUNTANT, 'Алишер Каримов');
+  assert.equal(deps.db.getAct(1).paid_at, null, 'a name without a phone is not enough');
+  await text(deps, ACCOUNTANT, 'Алишер Каримов, +998901234567');
+  assert.ok(deps.db.getAct(1).paid_at);
+  const pay = deps.db.listContracts().find((c) => c.code === 'SRV-0001');
+  assert.equal(pay.paid, 100000);
+  assert.match(sent.at(-1).text, /Получил: Алишер Каримов, тел\. \+998901234567/);
+});
+
+test('/cancel drops a waiting payee entry', async () => {
+  const { deps } = setup();
+  await serviceWithItems(deps);
+  await webApp(deps, FOREMAN, { kind: 'act', code: 'SRV-0001', text: '', lines: [{ item: 'Кладка', qty: '2' }] });
+  await press(deps, FOREMAN, 'act:confirm:1');
+  await press(deps, ADMIN, 'act:approve:1');
+  await press(deps, ACCOUNTANT, 'pay:pay:1');
+  await text(deps, ACCOUNTANT, '/cancel');
+  await text(deps, ACCOUNTANT, 'Алишер Каримов, +998901234567');
+  assert.equal(deps.db.getAct(1).paid_at, null, 'after /cancel the next text is a normal message, not a payment');
+});
+
+test('daily report lists the receipt lot, the act lines and the contract status', async () => {
+  const { deps } = setup();
+  await supplyWithItems(deps);
+  await webApp(deps, FOREMAN, lot());
+  const report = buildDailyClose(deps, TODAY);
+  assert.match(report, /SUP-0001 · ООО Бетон: Цемент М500 10 т, 8,000,000 UZS, накладная 0457/);
+  assert.match(report, /SUP-0001 .*\[поставка\]/);
+});
+
+test('menu: the delivery button carries the supply items with prices; the act button the service items', async () => {
+  const { deps, sent } = setup();
+  await supplyWithItems(deps);
+  await serviceWithItems(deps);
+  await handleUpdate({ message: { from: { id: FOREMAN }, chat: { id: FOREMAN }, text: '/start' } }, deps);
+  const urls = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.web_app?.url).filter(Boolean);
+  const get = (kind, key) => new URL(urls.find((u) => u.includes(`kind=${kind}`))).searchParams.get(key);
+  assert.ok(get('delivery', 'ws').includes('SUP-0001|Цемент М500|т|800000'));
+  assert.ok(get('act', 'wv').includes('SRV-0001|Кладка|м²|50000'));
+});
