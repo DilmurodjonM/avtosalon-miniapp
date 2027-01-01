@@ -172,6 +172,11 @@
     contract: { title: 'Янги шартнома', sub: 'Шартнома маълумотларини киритинг. Администратор тасдиқлагунча акт ва харажат киритиб бўлмайди.', desc: 'Изоҳ (ихтиёрий)', amount: 'Шартнома суммаси' },
   };
   const T = TEXT[kind];
+  // Each form has its own accent: button, header line, and home tile.
+  const ACCENT = { home: '#3f8f8a', act: '#3f8f8a', expense: '#b07a3c', report: '#5b7fa6', delivery: '#6f8f4e', payment: '#8b5e7e', contract: '#9c8442' };
+  document.documentElement.style.setProperty('--gold', ACCENT[kind] || ACCENT.act);
+  document.documentElement.style.setProperty('--gold-hi', ACCENT[kind] || ACCENT.act);
+  document.querySelector('.bar').style.borderBottom = '3px solid ' + (ACCENT[kind] || ACCENT.act);
   $('title').textContent = T.title;
   $('sub').textContent = T.sub;
 
@@ -192,6 +197,7 @@
       hp.set('kind', t.kind);
       const a = document.createElement('a');
       a.className = 'tile';
+      a.style.borderLeftColor = ACCENT[t.kind];
       a.href = '?' + hp.toString();
       const strong = document.createElement('strong'); strong.textContent = t.title;
       const small = document.createElement('small'); small.textContent = t.sub;
