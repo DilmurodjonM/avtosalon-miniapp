@@ -126,7 +126,8 @@ function checkDay(v, todayKey) {
 }
 
 function parseDeliveryData(d, todayKey) {
-  const supplier = cleanText(d.supplier, 80);
+  const contract = typeof d.contract === 'string' && d.contract.trim() ? d.contract.trim().toUpperCase() : null;
+  const supplier = d.supplier ? cleanText(d.supplier, 80) : null; // optional: a contract names the supplier
   const material = cleanText(d.material, 80);
   const analog = d.analog ? cleanText(d.analog, 80) : null;
   const unit = d.unit ? cleanText(d.unit, 10) : '';
@@ -135,10 +136,10 @@ function parseDeliveryData(d, todayKey) {
   const noteNo = typeof d.note_no === 'string' && NOTE_RE.test(d.note_no.trim()) ? d.note_no.trim() : null;
   const day = checkDay(d.date, todayKey);
   const note = d.note ? cleanText(d.note, 300) : '';
-  if (!supplier || !material || qty === null || amount === null || !noteNo || day === null || note === null) return null;
+  if ((!supplier && !contract) || !material || qty === null || amount === null || !noteNo || day === null || note === null) return null;
   if (d.analog && !analog) return null;
   if (unit === null) return null;
-  return { kind: 'delivery', supplier, material, analog, unit, qty, amount, note_no: noteNo, date: day, note, confirm: d.confirm === true };
+  return { kind: 'delivery', contract, supplier, material, analog, unit, qty, amount, note_no: noteNo, date: day, note, confirm: d.confirm === true };
 }
 
 // New contract from the Mini App form. Role and approval rules are applied in saveContract, not here.
@@ -148,17 +149,22 @@ function parseContractData(d) {
   const contractor = cleanText(d.contractor, 200);
   const total = parseAmount(String(d.total ?? ''));
   const note = d.note ? cleanText(d.note, 300) : '';
-  if (!isValidCode(code) || !name || !contractor || total === null || note === null) return null;
-  return { kind: 'contract', code, name, contractor, total, note };
+  if (d.type !== undefined && !['service', 'supply'].includes(d.type)) return null;
+  const type = d.type === 'supply' ? 'supply' : 'service';
+  const due = d.due_date ? String(d.due_date) : '';
+  const dueOk = due === '' || (/^\d{4}-\d{2}-\d{2}$/.test(due) && !Number.isNaN(Date.parse(`${due}T00:00:00Z`)));
+  if (!isValidCode(code) || !name || !contractor || total === null || note === null || !dueOk) return null;
+  return { kind: 'contract', code, name, contractor, total, note, type, due_date: due || null };
 }
 
 function parsePaymentData(d, todayKey) {
-  const supplier = cleanText(d.supplier, 80);
+  const contract = typeof d.contract === 'string' && d.contract.trim() ? d.contract.trim().toUpperCase() : null;
+  const supplier = d.supplier ? cleanText(d.supplier, 80) : null;
   const amount = parseAmount(String(d.amount ?? ''));
   const note = d.note ? cleanText(d.note, 200) : '';
   const day = checkDay(d.date, todayKey);
-  if (!supplier || amount === null || note === null || day === null) return null;
-  return { kind: 'payment', supplier, amount, note, date: day, confirm: d.confirm === true };
+  if ((!supplier && !contract) || amount === null || note === null || day === null) return null;
+  return { kind: 'payment', contract, supplier, amount, note, date: day, confirm: d.confirm === true };
 }
 
 // todayKey: "YYYY-MM-DD" in the business time zone (used for default and limit of entry dates).
@@ -194,8 +200,22 @@ function checkBudget(total, spent, amount) {
 
 // Payment status of a contract: paid in full, partly paid, or not paid yet.
 function contractPayStatus(c) {
+  if (c.type === 'supply') {
+    if (c.received > 0 && c.paid >= c.received) return 'Оплачен полностью';
+    return c.paid > 0 ? 'Частично оплачен' : 'Не оплачен';
+  }
   if (c.paid >= c.total) return 'Оплачен полностью';
   return c.paid > 0 ? 'Частично оплачен' : 'Не оплачен';
+}
+
+// Owed to the contractor: supply = received minus paid; service = approved acts minus act payments.
+function contractOwed(c) {
+  return c.type === 'supply' ? c.received - c.paid : c.approvedActs - c.actPaid;
+}
+
+// Late only after the agreed due date plus the 15-day grace period (terms are agreed verbally).
+function isLate(c, todayKey) {
+  return Boolean(c.due_date) && contractOwed(c) > 0 && dayDiff(c.due_date, todayKey) > 15;
 }
 
 // One contract line for the contract list: code, name, status, paid, remaining.
@@ -303,6 +323,16 @@ CREATE TABLE IF NOT EXISTS day_closes (
   closed_by INTEGER NOT NULL,
   closed_at TEXT NOT NULL
 );
+-- Extra lines added when a supply delivery goes over the contract amount. Each line points to the line it extends.
+CREATE TABLE IF NOT EXISTS contract_lines (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contract_id INTEGER NOT NULL REFERENCES contracts(id),
+  name TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  ref_line_id INTEGER,
+  created_day TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at TEXT NOT NULL,
@@ -325,6 +355,13 @@ function openStore(file) {
   if (!contractCols.includes('note')) db.exec("ALTER TABLE contracts ADD COLUMN note TEXT NOT NULL DEFAULT ''");
   const delCols = db.prepare('PRAGMA table_info(deliveries)').all().map((c) => c.name);
   if (!delCols.includes('note')) db.exec("ALTER TABLE deliveries ADD COLUMN note TEXT NOT NULL DEFAULT ''");
+  if (!delCols.includes('contract_id')) db.exec('ALTER TABLE deliveries ADD COLUMN contract_id INTEGER');
+  if (!delCols.includes('line_id')) db.exec('ALTER TABLE deliveries ADD COLUMN line_id INTEGER');
+  if (!contractCols.includes('type')) db.exec("ALTER TABLE contracts ADD COLUMN type TEXT NOT NULL DEFAULT 'service'");
+  if (!contractCols.includes('supplier_id')) db.exec('ALTER TABLE contracts ADD COLUMN supplier_id INTEGER');
+  if (!contractCols.includes('due_date')) db.exec('ALTER TABLE contracts ADD COLUMN due_date TEXT');
+  const spCols = db.prepare('PRAGMA table_info(supplier_payments)').all().map((c) => c.name);
+  if (!spCols.includes('contract_id')) db.exec('ALTER TABLE supplier_payments ADD COLUMN contract_id INTEGER');
   const actCols = db.prepare('PRAGMA table_info(acts)').all().map((c) => c.name);
   if (!actCols.includes('paid_by')) db.exec('ALTER TABLE acts ADD COLUMN paid_by INTEGER');
   if (!actCols.includes('paid_at')) db.exec('ALTER TABLE acts ADD COLUMN paid_at TEXT');
@@ -335,9 +372,10 @@ function openStore(file) {
   const q = (sql) => db.prepare(sql);
 
   return {
-    createContract({ code, name, contractor, total, status = 'active', created_by = null, note = '' }) {
-      const r = q('INSERT INTO contracts (code,name,contractor,total,status,created_by,note,created_at) VALUES (?,?,?,?,?,?,?,?)')
-        .run(code, name, contractor, total, status, created_by, note, now());
+    createContract({ code, name, contractor, total, status = 'active', created_by = null, note = '', type = 'service', supplier_id = null, due_date = null }) {
+      const r = q(`INSERT INTO contracts (code,name,contractor,total,status,created_by,note,created_at,type,supplier_id,due_date)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(code, name, contractor, total, status, created_by, note, now(), type, supplier_id, due_date);
       return Number(r.lastInsertRowid);
     },
     setContractStatus(id, status) {
@@ -353,8 +391,45 @@ function openStore(file) {
       return q('SELECT * FROM contracts WHERE id=?').get(id) ?? null;
     },
     listContracts() {
-      return q(`SELECT c.*, COALESCE((SELECT SUM(amount) FROM payments p WHERE p.contract_id=c.id),0) AS paid
+      return q(`SELECT c.*,
+                  COALESCE((SELECT SUM(amount) FROM payments p WHERE p.contract_id=c.id),0)
+                  + COALESCE((SELECT SUM(amount) FROM supplier_payments sp WHERE sp.contract_id=c.id),0) AS paid,
+                  COALESCE((SELECT SUM(amount) FROM payments p WHERE p.contract_id=c.id AND p.kind='act'),0) AS actPaid,
+                  COALESCE((SELECT SUM(amount) FROM deliveries d WHERE d.contract_id=c.id),0) AS received,
+                  COALESCE((SELECT SUM(amount) FROM acts a WHERE a.contract_id=c.id AND a.status='approved'),0) AS approvedActs,
+                  (SELECT name FROM suppliers s WHERE s.id=c.supplier_id) AS supplier
                 FROM contracts c ORDER BY c.code`).all();
+    },
+    contractReceived(contractId) {
+      return q('SELECT COALESCE(SUM(amount),0) AS s FROM deliveries WHERE contract_id=?').get(contractId).s;
+    },
+    contractPaidToSupplier(contractId) {
+      return q('SELECT COALESCE(SUM(amount),0) AS s FROM supplier_payments WHERE contract_id=?').get(contractId).s;
+    },
+    findSupplierById(id) {
+      return q('SELECT * FROM suppliers WHERE id=?').get(id) ?? null;
+    },
+    addContractTotal(id, delta) {
+      return q('UPDATE contracts SET total=total+? WHERE id=?').run(delta, id).changes;
+    },
+    insertContractLine({ contract_id, name, amount, ref_line_id = null, created_day }) {
+      return Number(q(`INSERT INTO contract_lines (contract_id,name,amount,ref_line_id,created_day,created_at)
+                       VALUES (?,?,?,?,?,?)`).run(contract_id, name, amount, ref_line_id, created_day, now()).lastInsertRowid);
+    },
+    lastLineNamed(contractId, name) {
+      return q('SELECT * FROM contract_lines WHERE contract_id=? AND name=? ORDER BY id DESC LIMIT 1').get(contractId, name) ?? null;
+    },
+    linesOn(day) {
+      return q(`SELECT l.*, c.code FROM contract_lines l JOIN contracts c ON c.id=l.contract_id
+                WHERE l.created_day=? ORDER BY l.id`).all(day);
+    },
+    actsBetween(sinceIso, untilIso) {
+      return q(`SELECT a.*, c.code FROM acts a JOIN contracts c ON c.id=a.contract_id
+                WHERE a.created_at>=? AND a.created_at<? ORDER BY a.id`).all(sinceIso, untilIso);
+    },
+    servicePaymentsBetween(sinceIso, untilIso) {
+      return q(`SELECT p.*, c.code FROM payments p JOIN contracts c ON c.id=p.contract_id
+                WHERE p.created_at>=? AND p.created_at<? ORDER BY p.id`).all(sinceIso, untilIso);
     },
     spent(contractId) {
       return q('SELECT COALESCE(SUM(amount),0) AS s FROM payments WHERE contract_id=?').get(contractId).s;
@@ -480,14 +555,15 @@ function openStore(file) {
       return q('SELECT * FROM deliveries WHERE supplier_id=? AND delivered_on=? AND amount=?').all(supplierId, day, amount);
     },
     insertDelivery(row) {
-      return Number(q(`INSERT INTO deliveries (supplier_id,material_id,qty,unit,amount,note_no,delivered_on,duplicate_ok,created_by,created_at,note)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+      return Number(q(`INSERT INTO deliveries (supplier_id,material_id,qty,unit,amount,note_no,delivered_on,duplicate_ok,created_by,created_at,note,contract_id,line_id)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(row.supplier_id, row.material_id, row.qty, row.unit, row.amount, row.note_no, row.delivered_on,
-          row.duplicate_ok, row.created_by, now(), row.note ?? '').lastInsertRowid);
+          row.duplicate_ok, row.created_by, now(), row.note ?? '', row.contract_id ?? null, row.line_id ?? null).lastInsertRowid);
     },
     deliveriesOn(day) {
-      return q(`SELECT d.*, s.name AS supplier, m.name AS material FROM deliveries d
+      return q(`SELECT d.*, s.name AS supplier, m.name AS material, c.code AS contract_code FROM deliveries d
                 JOIN suppliers s ON s.id=d.supplier_id JOIN materials m ON m.id=d.material_id
+                LEFT JOIN contracts c ON c.id=d.contract_id
                 WHERE d.delivered_on=? ORDER BY d.id`).all(day);
     },
 
@@ -496,12 +572,13 @@ function openStore(file) {
       return q('SELECT * FROM supplier_payments WHERE supplier_id=? AND paid_on=? AND amount=?').all(supplierId, day, amount);
     },
     insertSupplierPayment(row) {
-      return Number(q(`INSERT INTO supplier_payments (supplier_id,amount,note,paid_on,duplicate_ok,created_by,created_at)
-                       VALUES (?,?,?,?,?,?,?)`)
-        .run(row.supplier_id, row.amount, row.note, row.paid_on, row.duplicate_ok, row.created_by, now()).lastInsertRowid);
+      return Number(q(`INSERT INTO supplier_payments (supplier_id,amount,note,paid_on,duplicate_ok,created_by,created_at,contract_id)
+                       VALUES (?,?,?,?,?,?,?,?)`)
+        .run(row.supplier_id, row.amount, row.note, row.paid_on, row.duplicate_ok, row.created_by, now(), row.contract_id ?? null).lastInsertRowid);
     },
     paymentsOn(day) {
-      return q(`SELECT p.*, s.name AS supplier FROM supplier_payments p JOIN suppliers s ON s.id=p.supplier_id
+      return q(`SELECT p.*, s.name AS supplier, c.code AS contract_code FROM supplier_payments p
+                JOIN suppliers s ON s.id=p.supplier_id LEFT JOIN contracts c ON c.id=p.contract_id
                 WHERE p.paid_on=? ORDER BY p.id`).all(day);
     },
 
@@ -872,6 +949,15 @@ async function saveDelivery(deps, msg, role, f) {
   if (!can(role, 'delivery.add')) return reply('Нет доступа.');
   if (db.dayClose(f.date)) return reply(`День ${f.date} уже закрыт. Запись в закрытый день не принимается. Обратитесь к бухгалтеру.`);
 
+  // A receipt always belongs to a supply contract. The supplier comes from the contract.
+  const contract = f.contract ? db.getContract(f.contract) : null;
+  if (!contract) return reply('Поставку записывают к договору на поставку материалов. Выберите договор.');
+  if (contract.type !== 'supply') {
+    return reply(`Договор ${contract.code} — на услуги. Поставку можно записать только к договору на поставку материалов.`);
+  }
+  if (contract.status !== 'active') return reply(contractNotActiveText(contract));
+  f.supplier = db.findSupplierById(contract.supplier_id).name;
+
   const sup = db.findSupplier(f.supplier);
   if (sup) {
     const dup = db.findDeliveryNote(sup.id, f.note_no);
@@ -897,6 +983,14 @@ async function saveDelivery(deps, msg, role, f) {
       'Если это другая поставка, откройте форму снова и отметьте «Это отдельная поставка».');
   }
 
+  // Over the contract amount: warn and wait for confirmation, then add an extra line to the contract.
+  const remaining = contract.total - db.contractReceived(contract.id);
+  const over = f.amount - remaining;
+  if (over > 0 && !f.confirm) {
+    return reply(`Поставка больше суммы договора ${contract.code}. Остаток: ${money(Math.max(remaining, 0), cur)}, поставка: ${money(f.amount, cur)}.\n` +
+      `Если это верно, отправьте форму снова с подтверждением: на ${money(over, cur)} будет добавлена доп. строка, и сумма договора вырастет.`);
+  }
+
   const supplierId = sup ? sup.id : db.insertSupplier(f.supplier);
   let materialId;
   if (mat) {
@@ -905,15 +999,25 @@ async function saveDelivery(deps, msg, role, f) {
   } else {
     materialId = db.insertMaterial(f.material, rootId);
   }
+  let lineId = null;
+  let extraText = '';
+  if (over > 0) {
+    const ref = db.lastLineNamed(contract.id, f.material);
+    lineId = db.insertContractLine({ contract_id: contract.id, name: f.material, amount: over, ref_line_id: ref?.id ?? null, created_day: f.date });
+    db.addContractTotal(contract.id, over);
+    extraText = `\nДоп. строка #${lineId} на ${money(over, cur)}${ref ? ` (к строке #${ref.id})` : ''}. ` +
+      `Сумма договора ${contract.code}: ${money(contract.total + over, cur)}.`;
+  }
   const id = db.insertDelivery({
     supplier_id: supplierId, material_id: materialId, qty: f.qty, unit: f.unit, amount: f.amount,
-    note_no: f.note_no, delivered_on: f.date, duplicate_ok: similar.length ? 1 : 0, created_by: msg.from.id, note: f.note,
+    note_no: f.note_no, delivered_on: f.date, duplicate_ok: similar.length || over > 0 ? 1 : 0, created_by: msg.from.id,
+    note: f.note, contract_id: contract.id, line_id: lineId,
   });
-  db.audit(msg.from.id, 'delivery.add', `#${id} ${f.supplier} ${f.note_no} ${f.amount}`);
+  db.audit(msg.from.id, 'delivery.add', `#${id} ${contract.code} ${f.supplier} ${f.note_no} ${f.amount}`);
   const bal = db.supplierBalances().find((s) => s.id === supplierId);
-  return reply(`Поставка #${id} записана.\n${f.supplier}, накладная ${f.note_no}\n` +
+  return reply(`Поставка #${id} записана по ${contract.code}.\n${f.supplier}, накладная ${f.note_no}\n` +
     `${f.material}: ${f.qty} ${f.unit} на ${money(f.amount, cur)}\n` +
-    `Долг поставщику: ${money(bal.received - bal.paid, cur)}`);
+    `Долг поставщику: ${money(bal.received - bal.paid, cur)}${extraText}`);
 }
 
 // Payment to a supplier. Gets a receipt number. Warns if it is over the debt or a possible duplicate.
@@ -924,6 +1028,29 @@ async function savePayment(deps, msg, role, f) {
   const cur = cfg.currency;
   if (!can(role, 'payment.add')) return reply('Нет доступа.');
   if (db.dayClose(f.date)) return reply(`День ${f.date} уже закрыт. Запись в закрытый день не принимается. Обратитесь к бухгалтеру.`);
+
+  if (f.contract) {
+    const contract = db.getContract(f.contract);
+    if (!contract || contract.type !== 'supply') {
+      return reply('Оплата поставщику привязывается к договору на поставку материалов. Выберите договор.');
+    }
+    const csup = db.findSupplierById(contract.supplier_id);
+    const owedC = db.contractReceived(contract.id) - db.contractPaidToSupplier(contract.id);
+    const warns = [];
+    if (f.amount > owedC) warns.push(`Оплата больше долга по ${contract.code}: долг ${money(owedC, cur)}. Если это аванс, отметьте «Подтверждаю».`);
+    const same = db.findSamePayment(csup.id, f.date, f.amount);
+    if (same.length) warns.push(`Похожая оплата уже есть: ${receiptNo(same[0].id)}, ${money(same[0].amount, cur)}, ${same[0].paid_on}.`);
+    if (warns.length && !f.confirm) {
+      return reply(`${warns.join('\n')}\nЕсли запись верна, отправьте форму снова с подтверждением.`);
+    }
+    const pid = db.insertSupplierPayment({
+      supplier_id: csup.id, contract_id: contract.id, amount: f.amount, note: f.note, paid_on: f.date,
+      duplicate_ok: warns.length ? 1 : 0, created_by: msg.from.id,
+    });
+    db.audit(msg.from.id, 'payment.add', `${receiptNo(pid)} ${contract.code} ${csup.name} ${f.amount}`);
+    return reply(`Оплата ${receiptNo(pid)} по ${contract.code} записана: ${money(f.amount, cur)} → ${csup.name}.\n` +
+      `Квитанцию подпишет поставщик. Долг по договору после оплаты: ${money(owedC - f.amount, cur)}.`);
+  }
 
   const sup = db.findSupplier(f.supplier);
   if (!sup) return reply(`Поставщик «${f.supplier}» не найден. Сначала запишите поставку от него.`);
@@ -972,25 +1099,55 @@ function buildBalances(deps) {
 function buildDailyClose(deps, dayKey) {
   const { db, cfg } = deps;
   const cur = cfg.currency;
+  const dayStart = startOfLocalDay(new Date(`${dayKey}T12:00:00Z`), cfg.timeZone);
+  const since = dayStart.toISOString();
+  const until = new Date(dayStart.getTime() + 86_400_000).toISOString();
   const dels = db.deliveriesOn(dayKey);
   const pays = db.paymentsOn(dayKey);
+  const acts = db.actsBetween(since, until);
+  const svcPays = db.servicePaymentsBetween(since, until);
+  const extra = db.linesOn(dayKey);
   const closed = db.dayClose(dayKey);
   const flagged = [...dels, ...pays].filter((x) => x.duplicate_ok).length;
-  const lines = [`Сверка за ${dayKey}`, '', `Поставки: ${dels.length}`];
-  if (!dels.length) lines.push('  нет');
+  const out = [`Сверка за ${dayKey}`, '', `Поставки (партии): ${dels.length}`];
+  if (!dels.length) out.push('  нет');
   for (const d of dels) {
-    lines.push(`${d.duplicate_ok ? '❗' : '✓'} ${d.supplier}: ${d.material} ${d.qty} ${d.unit}, ${money(d.amount, cur)}, накладная ${d.note_no}`);
+    out.push(`${d.duplicate_ok ? '❗' : '✓'} ${d.contract_code ?? '—'} · ${d.supplier}: ${d.material} ${d.qty} ${d.unit}, ` +
+      `${money(d.amount, cur)}, накладная ${d.note_no}${d.line_id ? ` (доп. строка #${d.line_id})` : ''}`);
   }
-  lines.push('', `Оплаты поставщикам: ${pays.length}`);
-  if (!pays.length) lines.push('  нет');
+  if (extra.length) {
+    out.push('', 'Доп. строки договоров:');
+    for (const l of extra) out.push(`  #${l.id} ${l.code} · ${l.name}: ${money(l.amount, cur)}${l.ref_line_id ? ` (к строке #${l.ref_line_id})` : ''}`);
+  }
+  out.push('', `Акты: ${acts.length}`);
+  if (!acts.length) out.push('  нет');
+  for (const a of acts) {
+    const st = a.status === 'approved' ? 'утверждён' : a.status === 'rejected' ? 'отклонён' : 'на утверждении';
+    out.push(`  #${a.id} ${a.code}: ${money(a.amount, cur)} · ${st}`);
+  }
+  out.push('', `Оплаты поставщикам: ${pays.length}`);
+  if (!pays.length) out.push('  нет');
   for (const p of pays) {
-    lines.push(`${p.duplicate_ok ? '❗' : '✓'} ${receiptNo(p.id)} ${p.supplier}: ${money(p.amount, cur)}${p.note ? ` (${p.note})` : ''}`);
+    out.push(`${p.duplicate_ok ? '❗' : '✓'} ${receiptNo(p.id)} ${p.contract_code ?? '—'} · ${p.supplier}: ${money(p.amount, cur)}${p.note ? ` (${p.note})` : ''}`);
   }
-  lines.push('');
-  if (closed) lines.push('✓ День закрыт.');
-  else if (flagged) lines.push(`❗ Не закрыт. Отмеченных записей: ${flagged}. Проверьте их.`);
-  else lines.push('❗ Не закрыт. Если всё сверено с бумагами, нажмите «Закрыть день».');
-  return lines.join('\n');
+  out.push('', `Оплаты по актам и расходам: ${svcPays.length}`);
+  if (!svcPays.length) out.push('  нет');
+  for (const p of svcPays) out.push(`  ${p.code}: ${money(p.amount, cur)}${p.note ? ` · ${p.note}` : ''}`);
+  out.push('', 'Договоры:');
+  const active = db.listContracts().filter((c) => c.status === 'active');
+  if (!active.length) out.push('  нет');
+  for (const c of active) {
+    const owed = contractOwed(c);
+    const late = isLate(c, dayKey) ? ' ⏰ просрочено (срок + 15 дней)' : '';
+    const volume = c.type === 'supply' ? `получено ${money(c.received, cur)}` : `акты ${money(c.approvedActs, cur)}`;
+    out.push(`  ${c.code} ${c.name} [${c.type === 'supply' ? 'поставка' : 'услуги'}]: ${contractPayStatus(c)}; ` +
+      `${volume}, оплачено ${money(c.paid, cur)}, долг ${money(owed, cur)}${late}`);
+  }
+  out.push('');
+  if (closed) out.push('✓ День закрыт.');
+  else if (flagged) out.push(`❗ Не закрыт. Отмеченных записей: ${flagged}. Проверьте их.`);
+  else out.push('❗ Не закрыт. Если всё сверено с бумагами, нажмите «Закрыть день».');
+  return out.join('\n');
 }
 
 // Ids of everyone whose role carries the permission (used for payment notices).
@@ -1015,7 +1172,10 @@ async function saveContract(deps, chatId, userId, role, p) {
   if (deps.db.getContract(p.code)) return reply(`Договор ${p.code} уже существует.`);
   const isAdmin = can(role, 'contract.create');
   const status = isAdmin ? 'active' : 'pending';
-  const id = deps.db.createContract({ ...p, status, created_by: userId });
+  const supplier_id = p.type === 'supply'
+    ? (deps.db.findSupplier(p.contractor)?.id ?? deps.db.insertSupplier(p.contractor))
+    : null;
+  const id = deps.db.createContract({ ...p, status, created_by: userId, supplier_id });
   deps.db.audit(userId, 'contract.create', `${p.code} ${p.total} ${status}`);
   const cur = deps.cfg.currency;
   if (isAdmin) return reply(`Договор ${p.code} создан (#${id}). Бюджет ${money(p.total, cur)}.`);
@@ -1085,6 +1245,9 @@ function menuKeyboard(role, deps, allContracts) {
   const contractParam = contracts.map((c) => `${c.code}|${c.name}`).join(';').slice(0, 1500);
   const reportParam = ['ALL|Весь объект', ...contracts.map((c) => `${c.code}|${c.name}`)].join(';').slice(0, 1500);
   const listParam = (names) => names.join(';').slice(0, 1500);
+  const listOf = (rows) => rows.map((c) => `${c.code}|${c.name}`).join(';').slice(0, 1500);
+  const serviceParam = listOf(contracts.filter((c) => c.type !== 'supply'));
+  const supplyParam = listOf(contracts.filter((c) => c.type === 'supply'));
   // Colors (Bot API 9.4 "style"): primary = blue, success = green, danger = red.
   const appBtn = (label, kind, style, extra = {}) => ({
     text: label,
@@ -1095,21 +1258,21 @@ function menuKeyboard(role, deps, allContracts) {
   const kinds = formKinds(role);
   if (base && kinds.length) {
     rows.push([appBtn('Бош саҳифа', 'home', 'primary', {
-      k: kinds.join(','), c: contractParam, r: reportParam,
+      k: kinds.join(','), c: contractParam, r: reportParam, sv: serviceParam, sp: supplyParam,
       s: listParam(deps.db.listSupplierNames()), m: listParam(deps.db.listMaterialNames()),
     })]);
   }
   if (base && can(role, 'contract.propose')) rows.push([appBtn('Янги шартнома', 'contract', 'primary')]);
-  if (base && can(role, 'act.submit')) rows.push([appBtn('Новый акт', 'act', 'primary', { c: contractParam })]);
+  if (base && can(role, 'act.submit')) rows.push([appBtn('Новый акт', 'act', 'primary', { sv: serviceParam })]);
   if (base && can(role, 'act.submit')) rows.push([appBtn('Отчёт за день', 'report', 'success', { c: reportParam })]);
   if (base && can(role, 'delivery.add')) {
     rows.push([appBtn('Поставка материалов', 'delivery', 'success', {
-      s: listParam(deps.db.listSupplierNames()), m: listParam(deps.db.listMaterialNames()),
+      sp: supplyParam, m: listParam(deps.db.listMaterialNames()),
     })]);
   }
   if (base && can(role, 'expense.add')) rows.push([appBtn('Новый расход', 'expense', 'danger', { c: contractParam })]);
   if (base && can(role, 'payment.add')) {
-    rows.push([appBtn('Оплата поставщику', 'payment', 'success', { s: listParam(deps.db.listSupplierNames()) })]);
+    rows.push([appBtn('Оплата поставщику', 'payment', 'success', { sp: supplyParam })]);
   }
   if (can(role, 'contract.propose')) rows.push([cbBtn('Новый договор', 'menu:newcontract', 'primary')]);
   if (can(role, 'view')) {
@@ -1231,6 +1394,7 @@ async function handleUpdate(update, deps) {
       const c = db.getContract(p.code);
       if (!c) return reply(`Договор ${p.code} не найден.`);
       if (c.status !== 'active') return reply(contractNotActiveText(c));
+      if (c.type === 'supply') return reply(`Договор ${c.code} — на поставку материалов. Акты бывают только по договорам на услуги.`);
       const photo = msg.photo?.at(-1)?.file_id ?? null;
       const id = db.createAct({
         contract_id: c.id, description: p.text, amount: p.amount, photo_file_id: photo, submitted_by: msg.from.id,
@@ -1473,5 +1637,5 @@ if (isMain) {
 
 export {
   loadConfig, openStore, parseWebAppData, parseAmount, parseQty, buildDashboard, buildBalances, buildDailyClose,
-  saveDelivery, savePayment, handleUpdate, handleCallback, receiptNo, localDayKey, createMoySklad, setupMenuButton, formKinds,
+  saveDelivery, savePayment, handleUpdate, handleCallback, receiptNo, localDayKey, createMoySklad, setupMenuButton, formKinds, contractPayStatus, contractOwed, isLate,
 };

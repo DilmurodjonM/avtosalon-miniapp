@@ -35,7 +35,7 @@ const allButtons = (sent) => sent.flatMap((m) => (m.extra.reply_markup?.inline_k
 
 test('parseWebAppData: contract form gets an upper-case code, a whole total and a remark', () => {
   const f = parseWebAppData(JSON.stringify(contractForm()), TODAY);
-  assert.deepEqual(f, { kind: 'contract', code: 'K2', name: 'Офис', contractor: 'ООО Строй', total: 120000000, note: 'Второй этаж' });
+  assert.deepEqual(f, { kind: 'contract', code: 'K2', name: 'Офис', contractor: 'ООО Строй', total: 120000000, note: 'Второй этаж', type: 'service', due_date: null });
 });
 
 test('parseWebAppData: contract form refuses a bad code, an empty name, or a fractional total', () => {
@@ -45,7 +45,7 @@ test('parseWebAppData: contract form refuses a bad code, an empty name, or a fra
 });
 
 test('parseWebAppData: remark is optional on a delivery and kept when given', () => {
-  const base = { kind: 'delivery', supplier: 'ООО Бетон', material: 'Цемент', unit: 'т', qty: '2', amount: 1000, note_no: '1' };
+  const base = { kind: 'delivery', contract: 'S1', material: 'Цемент', unit: 'т', qty: '2', amount: 1000, note_no: '1' };
   assert.equal(parseWebAppData(JSON.stringify(base), TODAY).note, '');
   assert.equal(parseWebAppData(JSON.stringify({ ...base, note: 'Ночью, без весов' }), TODAY).note, 'Ночью, без весов');
 });
@@ -91,7 +91,8 @@ test('an act from the form is refused while its contract is still pending', asyn
 
 test('a delivery saves its remark', async () => {
   const { deps } = setup();
-  await webApp(deps, 3, { kind: 'delivery', supplier: 'ООО Бетон', material: 'Цемент', unit: 'т', qty: '2',
+  deps.db.createContract({ code: 'S1', name: 'Цемент', contractor: 'ООО Бетон', total: 1e12, status: 'active', created_by: 1, type: 'supply', supplier_id: deps.db.insertSupplier('ООО Бетон') });
+  await webApp(deps, 3, { kind: 'delivery', contract: 'S1', material: 'Цемент', unit: 'т', qty: '2',
     amount: 1000000, note_no: '77', note: 'Частично', date: '' });
   assert.equal(deps.db.deliveriesOn(TODAY)[0].note, 'Частично');
 });

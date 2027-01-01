@@ -77,12 +77,16 @@
 </div>
 
 <div class="card" id="contractFieldsBlock" hidden>
+  <div class="label">Шартнома тури</div>
+  <select id="ctype"></select>
   <div class="label">Шартнома коди (лотин ҳарфи, рақам ёки тире)</div>
   <input id="ccode" autocomplete="off" autocapitalize="characters" maxlength="20" placeholder="масалан, K1">
   <div class="label">Шартнома номи</div>
   <input id="cname" autocomplete="off" maxlength="200" placeholder="масалан, Шоурум каркаси">
-  <div class="label">Пудратчи</div>
+  <div class="label" id="cContractorLabel">Пудратчи</div>
   <input id="ccontractor" autocomplete="off" maxlength="200" placeholder="пудратчи номи">
+  <div class="label">Тўлов муддати (ихтиёрий, келишилган сана)</div>
+  <input id="cdue" type="date">
 </div>
 
 <div class="card" id="workersBlock" hidden>
@@ -147,7 +151,8 @@
   const params = new URLSearchParams(location.search);
   const KINDS = ['home', 'act', 'expense', 'report', 'delivery', 'payment', 'contract'];
   const kind = KINDS.includes(params.get('kind')) ? params.get('kind') : 'home';
-  const contractSrc = (kind === 'report' && params.get('r')) ? params.get('r') : (params.get('c') || '');
+  const srcKey = { report: 'r', act: 'sv', delivery: 'sp', payment: 'sp' }[kind] || 'c';
+  const contractSrc = params.get(srcKey) || (srcKey === 'c' || srcKey === 'r' ? (params.get('c') || '') : '');
   const contracts = contractSrc.split(';').filter(Boolean).map(s => {
     const i = s.indexOf('|');
     return { code: s.slice(0, i), name: s.slice(i + 1) };
@@ -219,8 +224,8 @@
     act:      { contract: 1, amount: 1, text: 1 },
     expense:  { contract: 1, amount: 1, text: 1 },
     report:   { contract: 1, workers: 1, text: 1 },
-    delivery: { supplier: 1, material: 1, amount: 1, date: 1, text: 1, confirm: 1 },
-    payment:  { supplier: 1, amount: 1, date: 1, text: 1, confirm: 1 },
+    delivery: { contract: 1, material: 1, amount: 1, date: 1, text: 1, confirm: 1 },
+    payment:  { contract: 1, amount: 1, date: 1, text: 1, confirm: 1 },
     contract: { contractFields: 1, amount: 1, text: 1 },
   }[kind];
   show('contractBlock', !!layout.contract);
@@ -232,20 +237,12 @@
   show('dateBlock', !!layout.date);
   show('textBlock', !!layout.text);
   show('confirmBlock', !!layout.confirm);
-  if (kind === 'delivery') $('confirmText').textContent = 'Бу алоҳида етказиб бериш (дубль эмас).';
-  if (kind === 'payment') $('confirmText').textContent = 'Бу алоҳида тўлов: аванс ёки дубль эмас.';
+  if (kind === 'delivery') $('confirmText').textContent = 'Тасдиқлайман: алоҳида етказиб бериш ёки шартнома суммаси ошди (доп. қатор қўшилади).';
+  if (kind === 'payment') $('confirmText').textContent = 'Тасдиқлайман: бу аванс ёки алоҳида тўлов.';
   $('quick').hidden = quickTexts.length === 0;
   if (!contracts.length && layout.contract) $('noContracts').hidden = false;
 
-  // Payment: the supplier must already exist in the bot, so it is a dropdown.
-  if (kind === 'payment') {
-    $('supplier').hidden = true;
-    $('supplierSel').hidden = false;
-    $('supplierSel').appendChild(new Option('— танланг —', ''));
-    suppliers.forEach(name => $('supplierSel').appendChild(new Option(name, name)));
-    if (!suppliers.length) $('err').textContent = 'Етказиб берувчилар ҳали йўқ. Аввал поставка киритинг.';
-  }
-  const supplierEl = () => (kind === 'payment' ? $('supplierSel') : $('supplier'));
+
 
   // Date: today by default, up to 30 days back. Empty on the server means today.
   const pad = n => String(n).padStart(2, '0');
@@ -258,6 +255,8 @@
   suppliers.forEach(name => { if (kind !== 'payment') $('sList').appendChild(new Option(name, name)); });
   materials.forEach(name => $('mList').appendChild(new Option(name, name)));
   UNITS.forEach(u => $('unit').appendChild(new Option(u, u)));
+  [['service', 'Хизматлар (актлар)'], ['supply', 'Қурилиш материалларини етказиб бериш']]
+    .forEach(([v, t]) => $('ctype').appendChild(new Option(t, v)));
 
   contracts.forEach(c => {
     const b = document.createElement('button');
@@ -291,11 +290,15 @@
     $('amount').value = digits ? fmt(digits) : '';
     check();
   });
-  ['supplier', 'supplierSel', 'material', 'analog', 'qty', 'noteNo', 'text', 'ccode', 'cname', 'ccontractor'].forEach(id => $(id).addEventListener('input', check));
-  $('supplierSel').addEventListener('change', check);
+  ['material', 'analog', 'qty', 'noteNo', 'text', 'ccode', 'cname', 'ccontractor'].forEach(id => $(id).addEventListener('input', check));
   $('unit').addEventListener('change', check);
   $('day').addEventListener('change', check);
   $('confirm').addEventListener('change', check);
+  $('ctype').addEventListener('change', () => {
+    $('cContractorLabel').textContent = $('ctype').value === 'supply' ? 'Етказиб берувчи' : 'Пудратчи';
+    check();
+  });
+  $('cdue').addEventListener('input', check);
 
   const clean = s => s.replace(/\s+/g, ' ').trim();
   function amountValue() {
@@ -328,28 +331,26 @@
       if (!name) return { error: 'Шартнома номини киритинг.' };
       if (!contractor) return { error: 'Пудратчи номини киритинг.' };
       if (amountValue() === null) return { error: 'Суммани бутун сон билан киритинг.' };
-      return { payload: { kind, code, name, contractor, total: amountValue(), note: text } };
+      return { payload: { kind, code, name, contractor, total: amountValue(), note: text, type: $('ctype').value, due_date: $('cdue').value } };
     }
     if (kind === 'delivery') {
-      const supplier = clean($('supplier').value);
       const material = clean($('material').value);
       const noteNo = clean($('noteNo').value);
-      if (!supplier) return { error: 'Етказиб берувчини киритинг.' };
+      if (!chosen) return { error: 'Шартномани танланг (етказиб бериш).' };
       if (!material) return { error: 'Материални киритинг.' };
       if (qtyValue() === null) return { error: 'Миқдорни киритинг (нолдан катта).' };
       if (amountValue() === null) return { error: 'Суммани бутун сон билан киритинг.' };
       if (!noteNo) return { error: 'Накладной рақамини киритинг. Ёзилмаса поставка қабул қилинмайди.' };
       return { payload: {
-        kind, supplier, material, analog: clean($('analog').value), unit: $('unit').value,
+        kind, contract: chosen, material, analog: clean($('analog').value), unit: $('unit').value,
         qty: $('qty').value.trim(), amount: amountValue(), note_no: noteNo,
         date: $('day').value, note: text, confirm: $('confirm').checked,
       } };
     }
     if (kind === 'payment') {
-      const supplier = clean(supplierEl().value);
-      if (!supplier) return { error: 'Етказиб берувчини танланг.' };
+      if (!chosen) return { error: 'Шартномани танланг.' };
       if (amountValue() === null) return { error: 'Суммани бутун сон билан киритинг.' };
-      return { payload: { kind, supplier, amount: amountValue(), note: text, date: $('day').value, confirm: $('confirm').checked } };
+      return { payload: { kind, contract: chosen, amount: amountValue(), note: text, date: $('day').value, confirm: $('confirm').checked } };
     }
     if (!chosen) return { error: 'Шартномани танланг.' };
     if (kind === 'report') {

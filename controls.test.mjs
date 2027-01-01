@@ -21,6 +21,9 @@ function setup(extraEnv = {}) {
     APP_URL: 'https://example.test/index.html', ...extraEnv,
   });
   const deps = { cfg, db: openStore(':memory:'), tg, ms: createMoySklad(cfg.ms), lastDashboardDay: null };
+  // Receipts belong to a supply contract. S1 is large, so normal tests never go over it.
+  deps.db.createContract({ code: 'S1', name: 'Поставка материалов', contractor: 'ООО Бетон', total: 1e12,
+    status: 'active', created_by: 1, type: 'supply', supplier_id: deps.db.insertSupplier('ООО Бетон') });
   return { deps, sent, last: () => sent.at(-1)?.text ?? '' };
 }
 
@@ -30,7 +33,7 @@ const webApp = (deps, userId, payload) => handleUpdate({
 }, deps);
 
 const delivery = (over = {}) => ({
-  kind: 'delivery', supplier: 'ООО Бетон', material: 'Цемент М500', analog: '', unit: 'т',
+  kind: 'delivery', contract: 'S1', supplier: 'ООО Бетон', material: 'Цемент М500', analog: '', unit: 'т',
   qty: '12,5', amount: 9000000, note_no: '0457', date: '', confirm: false, ...over,
 });
 
@@ -89,7 +92,7 @@ test('a possible duplicate is held back until it is confirmed', async () => {
   const rows = deps.db.deliveriesOn(TODAY);
   assert.equal(rows.length, 2);
   assert.equal(rows[1].duplicate_ok, 1);
-  assert.match(buildDailyClose(deps, TODAY), /❗ ООО Бетон/);
+  assert.match(buildDailyClose(deps, TODAY), /❗ S1 · ООО Бетон/);
 });
 
 test('an analog is recorded under the main item, so the balance stays one line', async () => {
