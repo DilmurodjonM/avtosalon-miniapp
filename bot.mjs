@@ -6,7 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 // ---- src/config.js ----
-const ROLES = new Set(['admin', 'accountant', 'foreman']);
+const ROLES = new Set(['admin', 'accountant', 'foreman', 'controller']);
 
 // ROLE_IDS="admin:111,foreman:222,accountant:333"
 function parseRoles(s) {
@@ -45,10 +45,12 @@ function loadConfig(env = process.env) {
 // Pure business rules. No I/O, so they are easy to test.
 
 const PERMS = {
-  admin: new Set(['contract.create', 'budget.set', 'act.submit', 'act.approve', 'expense.add', 'sync.retry', 'view',
+  admin: new Set(['contract.create', 'contract.propose', 'budget.set', 'act.submit', 'act.approve', 'expense.add', 'sync.retry', 'view',
     'delivery.add', 'payment.add', 'close.day']),
   accountant: new Set(['expense.add', 'view', 'payment.add', 'close.day']),
   foreman: new Set(['act.submit', 'view', 'delivery.add']),
+  // Controller (Shavkat): may propose a contract; it stays pending until an admin approves it.
+  controller: new Set(['contract.propose', 'view']),
 };
 
 function can(role, perm) {
@@ -292,15 +294,22 @@ function openStore(file) {
   db.exec('PRAGMA foreign_keys = ON;');
   if (file !== ':memory:') db.exec('PRAGMA journal_mode = WAL;');
   db.exec(SCHEMA);
+  // Contracts added before approval existed are active; new non-admin ones start as 'pending'.
+  const contractCols = db.prepare('PRAGMA table_info(contracts)').all().map((c) => c.name);
+  if (!contractCols.includes('status')) db.exec("ALTER TABLE contracts ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
+  if (!contractCols.includes('created_by')) db.exec('ALTER TABLE contracts ADD COLUMN created_by INTEGER');
 
   const now = () => new Date().toISOString();
   const q = (sql) => db.prepare(sql);
 
   return {
-    createContract({ code, name, contractor, total }) {
-      const r = q('INSERT INTO contracts (code,name,contractor,total,created_at) VALUES (?,?,?,?,?)')
-        .run(code, name, contractor, total, now());
+    createContract({ code, name, contractor, total, status = 'active', created_by = null }) {
+      const r = q('INSERT INTO contracts (code,name,contractor,total,status,created_by,created_at) VALUES (?,?,?,?,?,?,?)')
+        .run(code, name, contractor, total, status, created_by, now());
       return Number(r.lastInsertRowid);
+    },
+    setContractStatus(id, status) {
+      return q('UPDATE contracts SET status=? WHERE id=? AND status=?').run(status, id, 'pending').changes;
     },
     setTotal(code, total) {
       return q('UPDATE contracts SET total=? WHERE code=?').run(total, code).changes;
@@ -750,6 +759,7 @@ async function saveReport(deps, msg, role, f) {
   if (f.code !== 'ALL') {
     const c = deps.db.getContract(f.code);
     if (!c) return deps.tg.sendMessage(chat, `Договор ${f.code} не найден.`);
+    if (c.status !== 'active') return deps.tg.sendMessage(chat, contractNotActiveText(c));
     name = c.name;
   }
   const id = deps.db.createReport({ contract_code: f.code, workers: f.workers, text: f.text, submitted_by: msg.from.id });
@@ -925,12 +935,83 @@ function buildDailyClose(deps, dayKey) {
   return lines.join('\n');
 }
 
+// "Новый договор" step-by-step entry. Kept in memory: a restart cancels an unfinished entry.
+const contractFlows = new Map(); // userId -> { index, data }
+const CONTRACT_STEPS = [
+  { key: 'code', ask: 'Введите код договора (например K1):' },
+  { key: 'name', ask: 'Введите название договора:' },
+  { key: 'contractor', ask: 'Введите подрядчика:' },
+  { key: 'total', ask: 'Введите сумму договора в UZS (целое число, например 500000000):' },
+];
+
+// Shared by the /contract command and the button flow, so the rules stay in one place.
+// Admin contracts are active at once. Any other role's contract is pending until an admin approves it.
+async function saveContract(deps, chatId, userId, role, p) {
+  const reply = (t, extra) => deps.tg.sendMessage(chatId, t, extra);
+  if (!can(role, 'contract.propose')) return reply('Договоры создаёт только администратор или контролёр.');
+  if (deps.db.getContract(p.code)) return reply(`Договор ${p.code} уже существует.`);
+  const isAdmin = can(role, 'contract.create');
+  const status = isAdmin ? 'active' : 'pending';
+  const id = deps.db.createContract({ ...p, status, created_by: userId });
+  deps.db.audit(userId, 'contract.create', `${p.code} ${p.total} ${status}`);
+  const cur = deps.cfg.currency;
+  if (isAdmin) return reply(`Договор ${p.code} создан (#${id}). Бюджет ${money(p.total, cur)}.`);
+
+  const text = `Новый договор #${id} ждёт утверждения\n${p.code} ${p.name}\nПодрядчик: ${p.contractor}\n` +
+    `Сумма: ${money(p.total, cur)}`;
+  const extra = { reply_markup: { inline_keyboard: [[
+    { text: 'Утвердить', callback_data: `contract:approve:${id}` },
+    { text: 'Отклонить', callback_data: `contract:reject:${id}` },
+  ]] } };
+  for (const aid of adminIds(deps.cfg)) {
+    deps.tg.sendMessage(aid, text, extra).catch((e) => console.error('notify approver failed', aid, e.message));
+  }
+  return reply(`Договор ${p.code} отправлен на утверждение. До утверждения по нему нельзя вносить акты и расходы.`);
+}
+
+async function contractFlowStep(deps, chatId, userId, role, text) {
+  const reply = (t) => deps.tg.sendMessage(chatId, t);
+  if (!can(role, 'contract.propose')) {
+    contractFlows.delete(userId);
+    return reply('Нет доступа.');
+  }
+  const flow = contractFlows.get(userId);
+  const step = CONTRACT_STEPS[flow.index];
+  let value;
+  if (step.key === 'code') {
+    const code = text.toUpperCase();
+    if (!isValidCode(code)) return reply('Код: латинские буквы, цифры или дефис, до 20 знаков. Введите ещё раз:');
+    if (deps.db.getContract(code)) return reply(`Договор ${code} уже существует. Введите другой код:`);
+    value = code;
+  } else if (step.key === 'total') {
+    value = parseAmount(text);
+    if (value === null) return reply('Сумма — целое число в UZS, например 500000000. Введите ещё раз:');
+  } else {
+    if (!text || text.length > 200) return reply('Введите текст (до 200 знаков):');
+    value = text;
+  }
+  flow.data[step.key] = value;
+  flow.index += 1;
+  if (flow.index < CONTRACT_STEPS.length) return reply(CONTRACT_STEPS[flow.index].ask);
+  contractFlows.delete(userId);
+  const p = { code: flow.data.code, name: flow.data.name, contractor: flow.data.contractor, total: flow.data.total };
+  return saveContract(deps, chatId, userId, role, p);
+}
+
+// Blocks acts and expenses on a contract that an admin has not approved.
+function contractNotActiveText(c) {
+  return c.status === 'pending'
+    ? `Договор ${c.code} ещё не утверждён. Акты и расходы по нему пока нельзя вносить.`
+    : `Договор ${c.code} отклонён. Акты и расходы по нему нельзя вносить.`;
+}
+
 // Button menu for the team. Nobody needs to type commands.
 // The Mini App URL carries the contract list and the form type, so the form
 // shows contracts as buttons instead of asking for codes.
-function menuKeyboard(role, deps, contracts) {
+function menuKeyboard(role, deps, allContracts) {
   const rows = [];
   const base = deps.cfg.appUrl;
+  const contracts = allContracts.filter((c) => c.status === 'active');
   const contractParam = contracts.map((c) => `${c.code}|${c.name}`).join(';').slice(0, 1500);
   const reportParam = ['ALL|Весь объект', ...contracts.map((c) => `${c.code}|${c.name}`)].join(';').slice(0, 1500);
   const listParam = (names) => names.join(';').slice(0, 1500);
@@ -949,6 +1030,7 @@ function menuKeyboard(role, deps, contracts) {
   if (base && can(role, 'payment.add')) {
     rows.push([appBtn('Оплата поставщику', 'payment', { s: listParam(deps.db.listSupplierNames()) })]);
   }
+  if (can(role, 'contract.propose')) rows.push([{ text: 'Новый договор', callback_data: 'menu:newcontract' }]);
   if (can(role, 'view')) {
     rows.push([{ text: 'Сводка', callback_data: 'menu:dashboard' }, { text: 'Договоры', callback_data: 'menu:contracts' }]);
   }
@@ -990,6 +1072,8 @@ async function handleUpdate(update, deps) {
   }
 
   const text = (msg.text ?? msg.caption ?? '').trim();
+  if (text.startsWith('/')) contractFlows.delete(msg.from.id); // a command cancels an unfinished contract
+  else if (contractFlows.has(msg.from.id)) return contractFlowStep(deps, chatId, msg.from.id, role, text);
   const m = text.match(/^\/(\w+)(?:@\w+)?\s*([\s\S]*)$/);
   if (!m) return sendMenu(chatId, role, deps); // любое обычное сообщение показывает кнопки
   const cmd = m[1].toLowerCase();
@@ -1005,15 +1089,15 @@ async function handleUpdate(update, deps) {
     case 'help':
       return reply(HELP(cur));
 
+    case 'cancel':
+      return sendMenu(chatId, role, deps, 'Отменено.');
+
     case 'contract': {
       if (!args.toLowerCase().startsWith('add ')) return reply('Формат: /contract add КОД | Название | Подрядчик | Сумма');
-      if (!can(role, 'contract.create')) return reply('Договоры создаёт только администратор.');
+      if (!can(role, 'contract.propose')) return reply('Договоры создаёт только администратор или контролёр.');
       const p = parseContractArgs(args.slice(4));
       if (!p) return reply('Формат: /contract add КОД | Название | Подрядчик | Сумма\nПример: /contract add K1 | Каркас шоурума | ООО Али | 500000000');
-      if (db.getContract(p.code)) return reply(`Договор ${p.code} уже существует.`);
-      const id = db.createContract(p);
-      db.audit(msg.from.id, 'contract.create', `${p.code} ${p.total}`);
-      return reply(`Договор ${p.code} создан (#${id}). Бюджет ${money(p.total, cur)}.`);
+      return saveContract(deps, chatId, msg.from.id, role, p);
     }
 
     case 'budget': {
@@ -1054,6 +1138,7 @@ async function handleUpdate(update, deps) {
       if (!p) return reply('Формат: /act КОД Сумма Описание\nМожно добавить фото с этой подписью.');
       const c = db.getContract(p.code);
       if (!c) return reply(`Договор ${p.code} не найден.`);
+      if (c.status !== 'active') return reply(contractNotActiveText(c));
       const photo = msg.photo?.at(-1)?.file_id ?? null;
       const id = db.createAct({
         contract_id: c.id, description: p.text, amount: p.amount, photo_file_id: photo, submitted_by: msg.from.id,
@@ -1072,6 +1157,7 @@ async function handleUpdate(update, deps) {
       if (!p) return reply('Формат: /expense КОД Сумма Описание');
       const c = db.getContract(p.code);
       if (!c) return reply(`Договор ${p.code} не найден.`);
+      if (c.status !== 'active') return reply(contractNotActiveText(c));
       const budget = checkBudget(c.total, db.spent(c.id), p.amount);
       if (!budget.ok) {
         return reply(`Отказано: превышен бюджет. Остаток ${money(budget.remaining, cur)}. Администратор может повысить его командой /budget.`);
@@ -1114,6 +1200,27 @@ async function handleCallback(cb, deps) {
   const answer = (text, alert = false) => deps.tg.answerCallbackQuery(cb.id, text, alert);
   const role = deps.cfg.roles.get(cb.from.id);
   const [kind, action, idStr] = (cb.data || '').split(':');
+  if (kind === 'menu' && action === 'newcontract') {
+    if (!can(role, 'contract.propose')) return answer('Нет доступа.', true);
+    await answer('');
+    contractFlows.set(cb.from.id, { index: 0, data: {} });
+    return deps.tg.sendMessage(cb.message.chat.id, `${CONTRACT_STEPS[0].ask}\nОтмена: /cancel`);
+  }
+  if (kind === 'contract') {
+    if (!can(role, 'act.approve')) return answer('Утверждать договоры может только администратор.', true);
+    const id = Number(idStr);
+    const c = deps.db.getContractById(id);
+    if (!c || c.status !== 'pending') return answer('Уже решено или не найдено.', true);
+    const newStatus = action === 'approve' ? 'active' : action === 'reject' ? 'rejected' : null;
+    if (!newStatus) return answer('Неизвестное действие');
+    deps.db.setContractStatus(id, newStatus);
+    deps.db.audit(cb.from.id, `contract.${action}`, `#${id} ${c.code}`);
+    const verb = newStatus === 'active' ? 'утверждён' : 'отклонён';
+    if (c.created_by) {
+      await deps.tg.sendMessage(c.created_by, `Договор ${c.code} ${verb}.`).catch(() => {});
+    }
+    return answer(`Договор ${c.code} ${verb}`);
+  }
   if (kind === 'menu') {
     if (!can(role, 'view')) return answer('Нет доступа.', true);
     await answer('');
