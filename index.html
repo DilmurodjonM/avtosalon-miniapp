@@ -7,27 +7,27 @@
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root {
-    --bg: #eef2ef;          /* soft gray-green page */
-    --fg: #1b2a41;          /* deep navy text */
-    --hint: #6b7280;        /* muted gray hints */
-    --card: #ffffff;        /* white cards and options */
-    --line: #d9dde4;        /* thin borders */
-    --input: #f7f9f8;       /* field background */
-    --bar: #1e7a4c;         /* header bar (palette) */
-    --gold: #1e7a4c;        /* main button (palette) */
-    --gold-hi: #2f9e6a;     /* selected option border */
-    --gold-fg: #ffffff;
-    --ok: #2e7d5b;          /* approve / success */
-    --bad: #b3261e;         /* reject / error */
+    --bg: #2a2825;          /* warm charcoal page */
+    --fg: #f6f1e4;          /* ivory text */
+    --hint: #c4bcaa;        /* muted ivory hints */
+    --card: #353230;        /* cards and options */
+    --line: #4f4a45;        /* thin borders */
+    --input: #24221f;       /* field background */
+    --bar: #1f1e1c;         /* header bar */
+    --gold: #3f8f8a;        /* main button: muted teal */
+    --gold-hi: #6fb8b2;     /* selected option border */
+    --gold-fg: #f6f1e4;     /* text on the main button */
+    --ok: #6fb8b2;          /* success */
+    --bad: #e8877c;         /* error text, readable on charcoal */
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body { margin: 0; padding: 0 16px 24px; font: 16px/1.45 -apple-system, 'Segoe UI', Roboto, system-ui, sans-serif; background: var(--bg); color: var(--fg); }
   h1 { font-size: 21px; font-weight: 700; letter-spacing: .01em; margin: 0 0 4px; color: var(--fg); }
   .bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 -16px 10px; padding: 14px 16px;
-         background: var(--bar); color: #fff; }
-  .bar h1 { color: #fff; margin: 0; }
-  .bar button { border: 0; border-radius: 20px; padding: 7px 12px; background: rgba(255,255,255,.2); color: #fff; font: inherit; font-size: 14px; white-space: nowrap; }
+         background: var(--bar); color: var(--fg); }
+  .bar h1 { color: var(--fg); margin: 0; }
+  .bar button { border: 0; border-radius: 20px; padding: 7px 12px; background: rgba(246,241,228,.16); color: var(--fg); font: inherit; font-size: 14px; white-space: nowrap; }
   .sub { color: var(--hint); margin: 12px 0 4px; font-size: 14px; }
   .card { background: var(--card); border-radius: 16px; padding: 14px; margin: 12px 0; box-shadow: 0 2px 8px rgba(0,0,0,.07); }
   .card > .label:first-child { margin-top: 0; }
@@ -37,10 +37,10 @@
   .opt { display: block; width: 100%; text-align: left; padding: 12px; border-radius: 10px; border: 2px solid transparent;
          background: var(--card); color: var(--fg); font: inherit; box-shadow: 0 1px 2px rgba(27,42,65,.06); }
   .opt small { display: block; color: var(--hint); }
-  .opt.on { border-color: var(--gold-hi); background: #fdf8ec; }
+  .opt.on { border-color: var(--gold-hi); background: var(--input); }
   input, textarea, select { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--card);
                     color: var(--fg); font: inherit; }
-  input:focus, textarea:focus, select:focus { outline: none; border-color: var(--gold); box-shadow: 0 0 0 3px rgba(184,145,47,.18); }
+  input:focus, textarea:focus, select:focus { outline: none; border-color: var(--gold); box-shadow: 0 0 0 3px rgba(63,143,138,.25); }
   textarea { min-height: 88px; resize: vertical; }
   .pair { display: grid; grid-template-columns: 110px 1fr; gap: 8px; }
   .quick { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
