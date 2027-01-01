@@ -255,3 +255,13 @@ test('team details: name and phone only; an individual ID or a company INN, each
   const c3 = deps.db.getContractById(deps.db.getAct(3).contract_id);
   assert.equal(c3.id_no, 'AB7654321');
 });
+
+test('menu follows the business sequence: contracts, receiving, acts, report, payments, expenses', async () => {
+  const { deps, sent } = setup();
+  await handleUpdate({ message: { from: { id: ADMIN }, chat: { id: ADMIN }, text: '/start' } }, deps);
+  const labels = sent.at(-1).extra.reply_markup.inline_keyboard.map((r) => r[0].text);
+  const order = ['Новый договор', 'Новый договор (хизмат)', 'Поставка материалов', 'Новый акт', 'Отчёт за день',
+    'Оплата поставщику', 'Оплата за услуги', 'Новый расход'];
+  const picked = labels.filter((l) => order.includes(l));
+  assert.deepEqual(picked, order);
+});

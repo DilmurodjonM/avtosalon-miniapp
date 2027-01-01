@@ -233,12 +233,13 @@
 
   // Home: big tiles, one tap to each form. Tiles keep the same URL parameters and change only kind.
   const TILES = [
-    { kind: 'act', title: 'Новый акт', sub: 'Акт по выполненной работе' },
-    { kind: 'expense', title: 'Новый расход', sub: 'Оплата по договору' },
-    { kind: 'report', title: 'Отчёт за день', sub: 'Что сделано на объекте сегодня' },
+    { kind: 'contract', type: 'supply', title: 'Новый договор', sub: 'Товар: поставка материалов' },
+    { kind: 'contract', type: 'service', title: 'Новый договор (хизмат)', sub: 'Услуги: работы по акту' },
     { kind: 'delivery', title: 'Поставка материалов', sub: 'Накладная обязательна' },
+    { kind: 'act', title: 'Новый акт', sub: 'Акт по выполненной работе' },
+    { kind: 'report', title: 'Отчёт за день', sub: 'Что сделано на объекте сегодня' },
     { kind: 'payment', title: 'Оплата поставщику', sub: 'С номером квитанции' },
-    { kind: 'contract', title: 'Новый договор', sub: 'Утверждает администратор' },
+    { kind: 'expense', title: 'Новый расход', sub: 'Мелкие расходы' },
   ];
   if (kind === 'home') {
     document.body.classList.add('home');
@@ -246,6 +247,7 @@
     const hp = new URLSearchParams(location.search);
     TILES.filter(t => !allowed.length || allowed.includes(t.kind)).forEach(t => {
       hp.set('kind', t.kind);
+      if (t.type) hp.set('type', t.type); else hp.delete('type');
       const a = document.createElement('a');
       a.className = 'tile';
       a.style.borderLeftColor = ACCENT[t.kind];
@@ -304,6 +306,9 @@
   catalog.forEach(name => $('iList').appendChild(new Option(name, name)));
   [['service', 'Хизматлар (актлар)'], ['supply', 'Қурилиш материалларини етказиб бериш']]
     .forEach(([v, t]) => $('ctype').appendChild(new Option(t, v)));
+  // A tile can open the contract form already set to supply or service.
+  if (params.get('type') === 'supply' || params.get('type') === 'service') $('ctype').value = params.get('type');
+  $('cContractorLabel').textContent = $('ctype').value === 'supply' ? 'Етказиб берувчи' : 'Пудратчи';
 
   contracts.forEach(c => {
     const b = document.createElement('button');

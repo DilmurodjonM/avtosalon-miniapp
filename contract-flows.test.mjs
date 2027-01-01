@@ -200,5 +200,5 @@ test('the controller can pay; the admin who approves still cannot pay an act', a
   const { deps, sent } = setup();
   await handleUpdate({ message: { from: { id: 4 }, chat: { id: 4 }, text: '/start' } }, deps);
   const buttons = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.text);
-  assert.ok(buttons.includes('К оплате'));
+  assert.ok(buttons.includes('Оплата за услуги'));
 });

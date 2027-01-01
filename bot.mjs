@@ -1657,25 +1657,20 @@ function menuKeyboard(role, deps, allContracts) {
       s: listParam(deps.db.listSupplierNames()), m: listParam(deps.db.listMaterialNames()),
     })]);
   }
-  if (base && can(role, 'contract.propose')) {
-    rows.push([appBtn('Янги шартнома', 'contract', 'primary', { ci: listParam(deps.db.listCatalogNames()) })]);
-  }
-  if (base && can(role, 'act.submit')) rows.push([appBtn('Новый акт', 'act', 'primary', { sv: serviceParam, wv: itemsOf('service') })]);
-  if (base && can(role, 'act.submit')) rows.push([appBtn('Отчёт за день', 'report', 'success', { c: reportParam })]);
-  if (base && can(role, 'delivery.add')) {
-    rows.push([appBtn('Поставка материалов', 'delivery', 'success', {
-      sp: supplyParam, ws: itemsOf('supply'),
-    })]);
-  }
-  if (base && can(role, 'expense.add')) rows.push([appBtn('Новый расход', 'expense', 'danger', { c: contractParam })]);
-  if (base && can(role, 'payment.add')) {
-    rows.push([appBtn('Оплата поставщику', 'payment', 'success', { sp: supplyParam })]);
-  }
-  if (can(role, 'contract.propose')) rows.push([cbBtn('Новый договор', 'menu:newcontract', 'primary')]);
+  // Order follows the business list: contracts, receiving, acts, report, payments, expenses.
+  const add = (ok, btn) => { if (ok) rows.push([btn]); };
+  const ci = listParam(deps.db.listCatalogNames());
+  add(base && can(role, 'contract.propose'), appBtn('Новый договор', 'contract', 'primary', { type: 'supply', ci }));
+  add(base && can(role, 'contract.propose'), appBtn('Новый договор (хизмат)', 'contract', 'primary', { type: 'service', ci }));
+  add(base && can(role, 'delivery.add'), appBtn('Поставка материалов', 'delivery', 'success', { sp: supplyParam, ws: itemsOf('supply') }));
+  add(base && can(role, 'act.submit'), appBtn('Новый акт', 'act', 'primary', { sv: serviceParam, wv: itemsOf('service') }));
+  add(base && can(role, 'act.submit'), appBtn('Отчёт за день', 'report', 'success', { c: reportParam }));
+  add(base && can(role, 'payment.add'), appBtn('Оплата поставщику', 'payment', 'success', { sp: supplyParam }));
+  add(can(role, 'payment.add'), cbBtn('Оплата за услуги', 'menu:topay', 'success'));
+  add(base && can(role, 'expense.add'), appBtn('Новый расход', 'expense', 'danger', { c: contractParam }));
   if (can(role, 'view')) {
     rows.push([cbBtn('Сводка', 'menu:dashboard', 'primary'), cbBtn('Договоры', 'menu:contracts', 'primary')]);
   }
-  if (can(role, 'payment.add')) rows.push([cbBtn('К оплате', 'menu:topay', 'success')]);
   if (can(role, 'close.day')) {
     rows.push([cbBtn('Поставщики', 'menu:balances', 'primary'), cbBtn('Сверка дня', 'menu:close', 'primary')]);
   }
