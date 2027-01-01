@@ -182,6 +182,15 @@ function parseItem(it) {
 }
 
 // Receipt lot: one delivery note, several items. Price comes from the contract, so only name and quantity are sent.
+// Payment of an approved service act from the Mini App: act id and the payee's name and phone (both required).
+function parseActPayment(d) {
+  const actId = Number(d.act);
+  const name = cleanText(d.payee_name, 80);
+  const phone = d.payee_phone ? cleanText(d.payee_phone, 30) : null;
+  if (!Number.isInteger(actId) || actId <= 0 || !name || !phone || (phone.match(/\d/g) ?? []).length < 7) return null;
+  return { kind: 'actpay', act: actId, payee_name: name, payee_phone: phone };
+}
+
 // Framework supply contract: unit prices only, no volume. Quantity is not part of the price list.
 function parseFrameworkItem(it) {
   if (!it || typeof it !== 'object') return null;
@@ -281,6 +290,7 @@ function parseWebAppData(raw, todayKey = '1970-01-01') {
   try { d = JSON.parse(raw); } catch { return null; }
   if (!d || typeof d !== 'object') return null;
   const kind = d.kind;
+  if (kind === 'actpay') return parseActPayment(d);
   if (kind === 'delivery' && d.new_supplier) return parseNewSupplier(d);
   if (kind === 'delivery' && Array.isArray(d.items)) return parseReceiptLot(d, todayKey);
   if (kind === 'delivery') return parseDeliveryData(d, todayKey);
@@ -1263,6 +1273,12 @@ async function completeActPayment(deps, chatId, userId, role, actId, payText) {
     return reply('Формат: исм, телефон. Например: Алишер Каримов, +998901234567. Бекор қилиш: /cancel');
   }
   payFlows.delete(userId);
+  return payActWithPayee(deps, chatId, userId, role, actId, payeeName, payeePhone);
+}
+
+// Pays an approved act to a named payee. Same checks for the chat flow and the Mini App form.
+async function payActWithPayee(deps, chatId, userId, role, actId, payeeName, payeePhone) {
+  const reply = (t) => deps.tg.sendMessage(chatId, t);
   const { db } = deps;
   const act = db.getAct(actId);
   const err = actPayBlock(deps, act, userId, role);
@@ -1657,17 +1673,18 @@ function menuKeyboard(role, deps, allContracts) {
       s: listParam(deps.db.listSupplierNames()), m: listParam(deps.db.listMaterialNames()),
     })]);
   }
-  // Order follows the business list: contracts, receiving, acts, report, payments, expenses.
+  // Same names and order as the Mini App home screen.
   const add = (ok, btn) => { if (ok) rows.push([btn]); };
   const ci = listParam(deps.db.listCatalogNames());
-  add(base && can(role, 'contract.propose'), appBtn('Новый договор', 'contract', 'primary', { type: 'supply', ci }));
-  add(base && can(role, 'contract.propose'), appBtn('Новый договор (хизмат)', 'contract', 'primary', { type: 'service', ci }));
-  add(base && can(role, 'delivery.add'), appBtn('Поставка материалов', 'delivery', 'success', { sp: supplyParam, ws: itemsOf('supply') }));
-  add(base && can(role, 'act.submit'), appBtn('Новый акт', 'act', 'primary', { sv: serviceParam, wv: itemsOf('service') }));
-  add(base && can(role, 'act.submit'), appBtn('Отчёт за день', 'report', 'success', { c: reportParam }));
-  add(base && can(role, 'payment.add'), appBtn('Оплата поставщику', 'payment', 'success', { sp: supplyParam }));
-  add(can(role, 'payment.add'), cbBtn('Оплата за услуги', 'menu:topay', 'success'));
-  add(base && can(role, 'expense.add'), appBtn('Новый расход', 'expense', 'danger', { c: contractParam }));
+  const unpaid = listParam(deps.db.approvedUnpaidActs().map((a) => `${a.id}|Акт #${a.id} · ${a.code} · ${money(a.amount, deps.cfg.currency)}`));
+  add(base && can(role, 'contract.propose'), appBtn('Договор (Келишув) - Товар', 'contract', 'primary', { type: 'supply', ci }));
+  add(base && can(role, 'contract.propose'), appBtn('Договор (Келишув) - Хизмат', 'contract', 'primary', { type: 'service', ci }));
+  add(base && can(role, 'delivery.add'), appBtn('Приемка (Кабул килиш) - Товар', 'delivery', 'success', { sp: supplyParam, ws: itemsOf('supply') }));
+  add(base && can(role, 'act.submit'), appBtn('Приемка (Кабул килиш) - Хизмат', 'act', 'primary', { sv: serviceParam, wv: itemsOf('service') }));
+  add(base && can(role, 'act.submit'), appBtn('Отчет за день (Кунлик Хисобот)', 'report', 'success', { c: reportParam }));
+  add(base && can(role, 'payment.add'), appBtn('Оплата (Тулов) - Товар', 'payment', 'success', { sp: supplyParam }));
+  add(base && can(role, 'payment.add'), appBtn('Оплата (Тулов) - Хизмат', 'actpay', 'success', { aa: unpaid }));
+  add(base && can(role, 'expense.add'), appBtn('Кунлик майда харажатлар', 'expense', 'danger', { c: contractParam }));
   if (can(role, 'view')) {
     rows.push([cbBtn('Сводка', 'menu:dashboard', 'primary'), cbBtn('Договоры', 'menu:contracts', 'primary')]);
   }
@@ -1719,6 +1736,7 @@ async function handleUpdate(update, deps) {
     if (f.kind === 'payment') return savePayment(deps, msg, role, f);
     if (f.kind === 'contract') return saveContract(deps, chatId, msg.from.id, role, f);
     if (f.kind === 'supplier_contract') return saveContract(deps, chatId, msg.from.id, role, f);
+    if (f.kind === 'actpay') return payActWithPayee(deps, chatId, msg.from.id, role, f.act, f.payee_name, f.payee_phone);
     msg = { ...msg, web_app_data: undefined, text: `/${f.kind} ${f.code} ${f.amount} ${f.text}`, caption: undefined };
     return handleUpdate({ message: msg }, deps);
   }

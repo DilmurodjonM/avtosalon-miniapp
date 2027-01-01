@@ -40,11 +40,11 @@ test('button is on /start for admin, controller and accountant, not for foreman'
   const { deps, sent } = setup();
   for (const id of [1, 4, 2]) {
     await text(deps, id, '/start');
-    assert.ok(buttons(sent).includes('Новый договор'), `user ${id} should see the button`);
+    assert.ok(buttons(sent).includes('Договор (Келишув) - Товар'), `user ${id} should see the button`);
   }
   for (const id of [3]) {
     await text(deps, id, '/start');
-    assert.ok(!buttons(sent).includes('Новый договор'), `user ${id} should not see the button`);
+    assert.ok(!buttons(sent).includes('Договор (Келишув) - Товар'), `user ${id} should not see the button`);
   }
 });
 

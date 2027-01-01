@@ -180,14 +180,14 @@ test('menu: foreman gets the delivery form; accountant gets payment and close bu
   const { deps, sent } = setup();
   await handleUpdate({ message: { from: { id: 3 }, chat: { id: 3 }, text: '/start' } }, deps);
   const foremanButtons = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.text);
-  assert.ok(foremanButtons.includes('Поставка материалов'));
-  assert.ok(!foremanButtons.includes('Оплата поставщику'));
+  assert.ok(foremanButtons.includes('Приемка (Кабул килиш) - Товар'));
+  assert.ok(!foremanButtons.includes('Оплата (Тулов) - Товар'));
 
   await handleUpdate({ message: { from: { id: 2 }, chat: { id: 2 }, text: '/start' } }, deps);
   const accountantButtons = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.text);
-  assert.ok(accountantButtons.includes('Оплата поставщику'));
+  assert.ok(accountantButtons.includes('Оплата (Тулов) - Товар'));
   assert.ok(accountantButtons.includes('Сверка дня'));
-  assert.ok(!accountantButtons.includes('Поставка материалов'));
+  assert.ok(!accountantButtons.includes('Приемка (Кабул килиш) - Товар'));
 });
 
 test('dashboard shows the day status and supplier debt', async () => {

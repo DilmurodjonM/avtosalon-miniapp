@@ -256,12 +256,24 @@ test('team details: name and phone only; an individual ID or a company INN, each
   assert.equal(c3.id_no, 'AB7654321');
 });
 
-test('menu follows the business sequence: contracts, receiving, acts, report, payments, expenses', async () => {
+test('menu follows the business sequence, with the same names as the home tiles', async () => {
   const { deps, sent } = setup();
   await handleUpdate({ message: { from: { id: ADMIN }, chat: { id: ADMIN }, text: '/start' } }, deps);
   const labels = sent.at(-1).extra.reply_markup.inline_keyboard.map((r) => r[0].text);
-  const order = ['Новый договор', 'Новый договор (хизмат)', 'Поставка материалов', 'Новый акт', 'Отчёт за день',
-    'Оплата поставщику', 'Оплата за услуги', 'Новый расход'];
-  const picked = labels.filter((l) => order.includes(l));
-  assert.deepEqual(picked, order);
+  const order = ['Договор (Келишув) - Товар', 'Договор (Келишув) - Хизмат', 'Приемка (Кабул килиш) - Товар',
+    'Приемка (Кабул килиш) - Хизмат', 'Отчет за день (Кунлик Хисобот)', 'Оплата (Тулов) - Товар',
+    'Оплата (Тулов) - Хизмат', 'Кунлик майда харажатлар'];
+  assert.deepEqual(labels.filter((l) => order.includes(l)), order);
+});
+
+test('service payment from the Mini App: an approved act is paid to the named payee; no payee, no payment', async () => {
+  const { deps, last } = setup();
+  await webApp(deps, FOREMAN, { kind: 'act', provider: { name: 'Бригада Анвар', phone: '+998935551122' }, text: '', lines: [{ item: 'Стяжка', unit: 'м²', qty: '2', unit_price: 1000 }] });
+  await press(deps, FOREMAN, 'act:confirm:1');
+  await press(deps, ADMIN, 'act:approve:1');
+  await webApp(deps, ACCOUNTANT, { kind: 'actpay', act: 1, payee_name: 'Алишер', payee_phone: '' });
+  assert.equal(deps.db.getAct(1).paid_at, null, 'no payee, no payment');
+  await webApp(deps, ACCOUNTANT, { kind: 'actpay', act: 1, payee_name: 'Алишер Каримов', payee_phone: '+998901234567' });
+  assert.ok(deps.db.getAct(1).paid_at);
+  assert.match(last(), /Получил: Алишер Каримов, тел\. \+998901234567/);
 });

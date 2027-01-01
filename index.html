@@ -59,7 +59,7 @@
   .itemrow .rowsum { align-self: center; color: var(--hint); font-size: 14px; }
   .itemrow button { margin-top: 6px; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; font-size: 13px; }
   .total { font-weight: 700; font-size: 18px; margin: 2px 0 0; }
-  .tiles { display: grid; gap: 12px; margin-top: 8px; }
+  .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
   .tile { display: block; text-decoration: none; color: var(--fg); background: var(--card); border-radius: 18px; padding: 20px 18px;
           border-left: 6px solid var(--gold); box-shadow: 0 2px 8px rgba(0,0,0,.07); }
   .tile strong { display: block; font-size: 19px; margin-bottom: 4px; }
@@ -193,9 +193,9 @@
   if (tg) { tg.ready(); tg.expand(); }
 
   const params = new URLSearchParams(location.search);
-  const KINDS = ['home', 'act', 'expense', 'report', 'delivery', 'payment', 'contract'];
+  const KINDS = ['home', 'act', 'expense', 'report', 'delivery', 'payment', 'contract', 'actpay'];
   const kind = KINDS.includes(params.get('kind')) ? params.get('kind') : 'home';
-  const srcKey = { report: 'r', act: 'sv', delivery: 'sp', payment: 'sp' }[kind] || 'c';
+  const srcKey = { report: 'r', act: 'sv', delivery: 'sp', payment: 'sp', actpay: 'aa' }[kind] || 'c';
   const contractSrc = params.get(srcKey) || (srcKey === 'c' || srcKey === 'r' ? (params.get('c') || '') : '');
   const contracts = contractSrc.split(';').filter(Boolean).map(s => {
     const i = s.indexOf('|');
@@ -220,11 +220,12 @@
     report:   { title: 'Кунлик ҳисобот', sub: 'Объектни танланг, одамлар сонини ва бугун нима қилинганини қисқача ёзинг.', desc: 'Бугун нима қилинди' },
     delivery: { title: 'Материал етказиб бериш', sub: 'Нима келтирилганини ёзинг. Қоғоздаги накладной рақами мажбурий.', desc: 'Изоҳ (ихтиёрий)', amount: 'Етказиб бериш суммаси' },
     payment:  { title: 'Етказиб берувчига тўлов', sub: 'Ҳар бир тўлов квитанция рақамини олади. Етказиб берувчи уни имзолайди.', desc: 'Изоҳ (ихтиёрий)', amount: 'Тўлов суммаси' },
+    actpay:   { title: 'Оплата (Тулов) - Хизмат', sub: 'Тасдиқланган акт учун тўлов. Қабул қилувчи исми ва телефони мажбурий.', desc: '' },
     contract: { title: 'Янги шартнома', sub: 'Шартнома маълумотларини киритинг. Администратор тасдиқлагунча акт ва харажат киритиб бўлмайди.', desc: 'Изоҳ (ихтиёрий)', amount: 'Шартнома суммаси' },
   };
   const T = TEXT[kind];
   // Each form has its own accent: button, header line, and home tile.
-  const ACCENT = { home: '#3f8f8a', act: '#3f8f8a', expense: '#b07a3c', report: '#5b7fa6', delivery: '#6f8f4e', payment: '#8b5e7e', contract: '#9c8442' };
+  const ACCENT = { home: '#3f8f8a', act: '#3f8f8a', expense: '#b07a3c', report: '#5b7fa6', delivery: '#6f8f4e', payment: '#8b5e7e', contract: '#9c8442', actpay: '#8b5e7e' };
   document.documentElement.style.setProperty('--gold', ACCENT[kind] || ACCENT.act);
   document.documentElement.style.setProperty('--gold-hi', ACCENT[kind] || ACCENT.act);
   document.querySelector('.bar').style.borderBottom = '3px solid ' + (ACCENT[kind] || ACCENT.act);
@@ -233,13 +234,14 @@
 
   // Home: big tiles, one tap to each form. Tiles keep the same URL parameters and change only kind.
   const TILES = [
-    { kind: 'contract', type: 'supply', title: 'Новый договор', sub: 'Товар: поставка материалов' },
-    { kind: 'contract', type: 'service', title: 'Новый договор (хизмат)', sub: 'Услуги: работы по акту' },
-    { kind: 'delivery', title: 'Поставка материалов', sub: 'Накладная обязательна' },
-    { kind: 'act', title: 'Новый акт', sub: 'Акт по выполненной работе' },
-    { kind: 'report', title: 'Отчёт за день', sub: 'Что сделано на объекте сегодня' },
-    { kind: 'payment', title: 'Оплата поставщику', sub: 'С номером квитанции' },
-    { kind: 'expense', title: 'Новый расход', sub: 'Мелкие расходы' },
+    { kind: 'contract', type: 'supply', title: 'Договор (Келишув) - Товар', sub: 'Нарх рўйхати, миқдор чекланмайди' },
+    { kind: 'contract', type: 'service', title: 'Договор (Келишув) - Хизмат', sub: 'Хизмат шартномаси' },
+    { kind: 'delivery', title: 'Приемка (Кабул килиш) - Товар', sub: 'Накладная мажбурий' },
+    { kind: 'act', title: 'Приемка (Кабул килиш) - Хизмат', sub: 'Акт, бир нечта иш' },
+    { kind: 'report', title: 'Отчет за день (Кунлик Хисобот)', sub: 'Бугун нима қилинди' },
+    { kind: 'payment', title: 'Оплата (Тулов) - Товар', sub: 'Квитанция рақами билан' },
+    { kind: 'actpay', title: 'Оплата (Тулов) - Хизмат', sub: 'Тасдиқланган акт учун' },
+    { kind: 'expense', title: 'Кунлик майда харажатлар', sub: 'Мелкие расходы' },
   ];
   if (kind === 'home') {
     document.body.classList.add('home');
@@ -273,6 +275,7 @@
     expense:  { contract: 1, amount: 1, text: 1 },
     report:   { contract: 1, workers: 1, text: 1 },
     delivery: { contract: 1, lot: 1, noteNo: 1, date: 1, text: 1, confirm: 1 },
+    actpay:   { contract: 1, payee: 1 },
     payment:  { contract: 1, amount: 1, date: 1, text: 1, payee: 1, confirm: 1 },
     contract: { contractFields: 1, text: 1 },
   }[kind];
@@ -650,6 +653,14 @@
       const got = lotGroup.collect();
       if (got.error) return got;
       return { payload: { kind, code: chosen, text, lines: got.items } };
+    }
+    if (kind === 'actpay') {
+      if (!chosen) return { error: 'Тасдиқланган актни танланг.' };
+      const pname = clean($('pname').value);
+      const pphone = clean($('pphone').value);
+      if (!pname) return { error: 'Кимга тўланганини ёзинг (исм).' };
+      if (!pphone) return { error: 'Қабул қилувчи телефонини киритинг.' };
+      return { payload: { kind, act: Number(chosen), payee_name: pname, payee_phone: pphone } };
     }
     if (kind === 'payment') {
       if (!chosen) return { error: 'Шартномани танланг.' };
