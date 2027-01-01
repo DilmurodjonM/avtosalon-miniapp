@@ -134,10 +134,22 @@ function parseDeliveryData(d, todayKey) {
   const amount = parseAmount(String(d.amount ?? ''));
   const noteNo = typeof d.note_no === 'string' && NOTE_RE.test(d.note_no.trim()) ? d.note_no.trim() : null;
   const day = checkDay(d.date, todayKey);
-  if (!supplier || !material || qty === null || amount === null || !noteNo || day === null) return null;
+  const note = d.note ? cleanText(d.note, 300) : '';
+  if (!supplier || !material || qty === null || amount === null || !noteNo || day === null || note === null) return null;
   if (d.analog && !analog) return null;
   if (unit === null) return null;
-  return { kind: 'delivery', supplier, material, analog, unit, qty, amount, note_no: noteNo, date: day, confirm: d.confirm === true };
+  return { kind: 'delivery', supplier, material, analog, unit, qty, amount, note_no: noteNo, date: day, note, confirm: d.confirm === true };
+}
+
+// New contract from the Mini App form. Role and approval rules are applied in saveContract, not here.
+function parseContractData(d) {
+  const code = typeof d.code === 'string' ? d.code.trim().toUpperCase() : '';
+  const name = cleanText(d.name, 200);
+  const contractor = cleanText(d.contractor, 200);
+  const total = parseAmount(String(d.total ?? ''));
+  const note = d.note ? cleanText(d.note, 300) : '';
+  if (!isValidCode(code) || !name || !contractor || total === null || note === null) return null;
+  return { kind: 'contract', code, name, contractor, total, note };
 }
 
 function parsePaymentData(d, todayKey) {
@@ -157,6 +169,7 @@ function parseWebAppData(raw, todayKey = '1970-01-01') {
   const kind = d.kind;
   if (kind === 'delivery') return parseDeliveryData(d, todayKey);
   if (kind === 'payment') return parsePaymentData(d, todayKey);
+  if (kind === 'contract') return parseContractData(d);
   if (kind === 'report') {
     const rc = typeof d.code === 'string' ? d.code.trim().toUpperCase() : '';
     const workers = Number(d.workers);
@@ -298,6 +311,9 @@ function openStore(file) {
   const contractCols = db.prepare('PRAGMA table_info(contracts)').all().map((c) => c.name);
   if (!contractCols.includes('status')) db.exec("ALTER TABLE contracts ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
   if (!contractCols.includes('created_by')) db.exec('ALTER TABLE contracts ADD COLUMN created_by INTEGER');
+  if (!contractCols.includes('note')) db.exec("ALTER TABLE contracts ADD COLUMN note TEXT NOT NULL DEFAULT ''");
+  const delCols = db.prepare('PRAGMA table_info(deliveries)').all().map((c) => c.name);
+  if (!delCols.includes('note')) db.exec("ALTER TABLE deliveries ADD COLUMN note TEXT NOT NULL DEFAULT ''");
   const actCols = db.prepare('PRAGMA table_info(acts)').all().map((c) => c.name);
   if (!actCols.includes('paid_by')) db.exec('ALTER TABLE acts ADD COLUMN paid_by INTEGER');
   if (!actCols.includes('paid_at')) db.exec('ALTER TABLE acts ADD COLUMN paid_at TEXT');
@@ -308,9 +324,9 @@ function openStore(file) {
   const q = (sql) => db.prepare(sql);
 
   return {
-    createContract({ code, name, contractor, total, status = 'active', created_by = null }) {
-      const r = q('INSERT INTO contracts (code,name,contractor,total,status,created_by,created_at) VALUES (?,?,?,?,?,?,?)')
-        .run(code, name, contractor, total, status, created_by, now());
+    createContract({ code, name, contractor, total, status = 'active', created_by = null, note = '' }) {
+      const r = q('INSERT INTO contracts (code,name,contractor,total,status,created_by,note,created_at) VALUES (?,?,?,?,?,?,?,?)')
+        .run(code, name, contractor, total, status, created_by, note, now());
       return Number(r.lastInsertRowid);
     },
     setContractStatus(id, status) {
@@ -453,10 +469,10 @@ function openStore(file) {
       return q('SELECT * FROM deliveries WHERE supplier_id=? AND delivered_on=? AND amount=?').all(supplierId, day, amount);
     },
     insertDelivery(row) {
-      return Number(q(`INSERT INTO deliveries (supplier_id,material_id,qty,unit,amount,note_no,delivered_on,duplicate_ok,created_by,created_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?)`)
+      return Number(q(`INSERT INTO deliveries (supplier_id,material_id,qty,unit,amount,note_no,delivered_on,duplicate_ok,created_by,created_at,note)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
         .run(row.supplier_id, row.material_id, row.qty, row.unit, row.amount, row.note_no, row.delivered_on,
-          row.duplicate_ok, row.created_by, now()).lastInsertRowid);
+          row.duplicate_ok, row.created_by, now(), row.note ?? '').lastInsertRowid);
     },
     deliveriesOn(day) {
       return q(`SELECT d.*, s.name AS supplier, m.name AS material FROM deliveries d
@@ -755,7 +771,7 @@ async function notifyForemenOfAct(deps, act, contract) {
   const cur = deps.cfg.currency;
   const text = `Акт #${act.id} по ${contract.code} (${contract.name})\nСумма: ${money(act.amount, cur)}\n` +
     `Работа: ${act.description}\nПодтвердите, что работа выполнена.`;
-  const extra = { reply_markup: { inline_keyboard: [[{ text: 'Работа выполнена', callback_data: `act:confirm:${act.id}` }]] } };
+  const extra = { reply_markup: { inline_keyboard: [[{ text: 'Работа выполнена', callback_data: `act:confirm:${act.id}`, style: 'primary' }]] } };
   for (const id of holdersOf(deps.cfg, 'act.confirm')) {
     deps.tg.sendMessage(id, text, extra).catch((e) => console.error('notify foreman failed', id, e.message));
   }
@@ -769,8 +785,8 @@ async function notifyAdminsOfAct(deps, act, contract) {
   const extra = {
     reply_markup: {
       inline_keyboard: [[
-        { text: 'Утвердить', callback_data: `act:approve:${act.id}` },
-        { text: 'Отклонить', callback_data: `act:reject:${act.id}` },
+        { text: 'Утвердить', callback_data: `act:approve:${act.id}`, style: 'success' },
+        { text: 'Отклонить', callback_data: `act:reject:${act.id}`, style: 'danger' },
       ]],
     },
   };
@@ -880,7 +896,7 @@ async function saveDelivery(deps, msg, role, f) {
   }
   const id = db.insertDelivery({
     supplier_id: supplierId, material_id: materialId, qty: f.qty, unit: f.unit, amount: f.amount,
-    note_no: f.note_no, delivered_on: f.date, duplicate_ok: similar.length ? 1 : 0, created_by: msg.from.id,
+    note_no: f.note_no, delivered_on: f.date, duplicate_ok: similar.length ? 1 : 0, created_by: msg.from.id, note: f.note,
   });
   db.audit(msg.from.id, 'delivery.add', `#${id} ${f.supplier} ${f.note_no} ${f.amount}`);
   const bal = db.supplierBalances().find((s) => s.id === supplierId);
@@ -996,8 +1012,8 @@ async function saveContract(deps, chatId, userId, role, p) {
   const text = `Новый договор #${id} ждёт утверждения\n${p.code} ${p.name}\nПодрядчик: ${p.contractor}\n` +
     `Сумма: ${money(p.total, cur)}`;
   const extra = { reply_markup: { inline_keyboard: [[
-    { text: 'Утвердить', callback_data: `contract:approve:${id}` },
-    { text: 'Отклонить', callback_data: `contract:reject:${id}` },
+    { text: 'Утвердить', callback_data: `contract:approve:${id}`, style: 'success' },
+    { text: 'Отклонить', callback_data: `contract:reject:${id}`, style: 'danger' },
   ]] } };
   for (const aid of adminIds(deps.cfg)) {
     deps.tg.sendMessage(aid, text, extra).catch((e) => console.error('notify approver failed', aid, e.message));
@@ -1051,30 +1067,45 @@ function menuKeyboard(role, deps, allContracts) {
   const contractParam = contracts.map((c) => `${c.code}|${c.name}`).join(';').slice(0, 1500);
   const reportParam = ['ALL|Весь объект', ...contracts.map((c) => `${c.code}|${c.name}`)].join(';').slice(0, 1500);
   const listParam = (names) => names.join(';').slice(0, 1500);
-  const appBtn = (label, kind, extra = {}) => ({
+  // Colors (Bot API 9.4 "style"): primary = blue, success = green, danger = red.
+  const appBtn = (label, kind, style, extra = {}) => ({
     text: label,
+    style,
     web_app: { url: `${base}?${new URLSearchParams({ kind, ...extra }).toString()}` },
   });
-  if (base && can(role, 'act.submit')) rows.push([appBtn('Новый акт', 'act', { c: contractParam })]);
-  if (base && can(role, 'act.submit')) rows.push([appBtn('Отчёт за день', 'report', { c: reportParam })]);
+  const cbBtn = (label, callback_data, style) => ({ text: label, callback_data, style });
+  if (base && can(role, 'contract.propose')) rows.push([appBtn('Янги шартнома', 'contract', 'primary')]);
+  if (base && can(role, 'act.submit')) rows.push([appBtn('Новый акт', 'act', 'primary', { c: contractParam })]);
+  if (base && can(role, 'act.submit')) rows.push([appBtn('Отчёт за день', 'report', 'success', { c: reportParam })]);
   if (base && can(role, 'delivery.add')) {
-    rows.push([appBtn('Поставка материалов', 'delivery', {
+    rows.push([appBtn('Поставка материалов', 'delivery', 'success', {
       s: listParam(deps.db.listSupplierNames()), m: listParam(deps.db.listMaterialNames()),
     })]);
   }
-  if (base && can(role, 'expense.add')) rows.push([appBtn('Новый расход', 'expense', { c: contractParam })]);
+  if (base && can(role, 'expense.add')) rows.push([appBtn('Новый расход', 'expense', 'danger', { c: contractParam })]);
   if (base && can(role, 'payment.add')) {
-    rows.push([appBtn('Оплата поставщику', 'payment', { s: listParam(deps.db.listSupplierNames()) })]);
+    rows.push([appBtn('Оплата поставщику', 'payment', 'success', { s: listParam(deps.db.listSupplierNames()) })]);
   }
-  if (can(role, 'contract.propose')) rows.push([{ text: 'Новый договор', callback_data: 'menu:newcontract' }]);
+  if (can(role, 'contract.propose')) rows.push([cbBtn('Новый договор', 'menu:newcontract', 'primary')]);
   if (can(role, 'view')) {
-    rows.push([{ text: 'Сводка', callback_data: 'menu:dashboard' }, { text: 'Договоры', callback_data: 'menu:contracts' }]);
+    rows.push([cbBtn('Сводка', 'menu:dashboard', 'primary'), cbBtn('Договоры', 'menu:contracts', 'primary')]);
   }
-  if (can(role, 'payment.add')) rows.push([{ text: 'К оплате', callback_data: 'menu:topay' }]);
+  if (can(role, 'payment.add')) rows.push([cbBtn('К оплате', 'menu:topay', 'success')]);
   if (can(role, 'close.day')) {
-    rows.push([{ text: 'Поставщики', callback_data: 'menu:balances' }, { text: 'Сверка дня', callback_data: 'menu:close' }]);
+    rows.push([cbBtn('Поставщики', 'menu:balances', 'primary'), cbBtn('Сверка дня', 'menu:close', 'primary')]);
   }
   return rows;
+}
+
+// Sets the bot's menu button (the button left of the text field) to open the Mini App.
+// Telegram opens a Mini App only when a user taps a button, so /start sends the form buttons too.
+async function setupMenuButton(deps) {
+  const base = deps.cfg.appUrl;
+  if (!base) return false;
+  await deps.tg.call('setChatMenuButton', {
+    menu_button: { type: 'web_app', text: 'Формы', web_app: { url: base } },
+  });
+  return true;
 }
 
 async function sendMenu(chatId, role, deps, intro = 'Что вы хотите сделать?') {
@@ -1104,6 +1135,7 @@ async function handleUpdate(update, deps) {
     if (f.kind === 'report') return saveReport(deps, msg, role, f);
     if (f.kind === 'delivery') return saveDelivery(deps, msg, role, f);
     if (f.kind === 'payment') return savePayment(deps, msg, role, f);
+    if (f.kind === 'contract') return saveContract(deps, chatId, msg.from.id, role, f);
     msg = { ...msg, web_app_data: undefined, text: `/${f.kind} ${f.code} ${f.amount} ${f.text}`, caption: undefined };
     return handleUpdate({ message: msg }, deps);
   }
@@ -1275,7 +1307,7 @@ async function handleCallback(cb, deps) {
       const acts = deps.db.approvedUnpaidActs();
       if (!acts.length) return deps.tg.sendMessage(chatId, 'Утверждённых актов к оплате нет.');
       const rowsKb = acts.map((a) => [{
-        text: `Оплатить #${a.id} ${a.code} · ${money(a.amount, deps.cfg.currency)}`, callback_data: `pay:pay:${a.id}`,
+        text: `Оплатить #${a.id} ${a.code} · ${money(a.amount, deps.cfg.currency)}`, callback_data: `pay:pay:${a.id}`, style: 'success',
       }]);
       return deps.tg.sendMessage(chatId, 'Акты к оплате (утверждены администратором):', { reply_markup: { inline_keyboard: rowsKb } });
     }
@@ -1283,7 +1315,7 @@ async function handleCallback(cb, deps) {
       if (!can(role, 'close.day')) return answer('Сверку делает бухгалтер или администратор.', true);
       const day = localDayKey(new Date(), deps.cfg.timeZone);
       const extra = deps.db.dayClose(day) ? {}
-        : { reply_markup: { inline_keyboard: [[{ text: 'Закрыть день', callback_data: 'close:confirm' }]] } };
+        : { reply_markup: { inline_keyboard: [[{ text: 'Закрыть день', callback_data: 'close:confirm', style: 'success' }]] } };
       return deps.tg.sendMessage(chatId, buildDailyClose(deps, day), extra);
     }
     return;
@@ -1385,6 +1417,7 @@ async function main() {
 
   // A leftover webhook makes getUpdates fail silently, so clear it before polling.
   await deps.tg.call('deleteWebhook', { drop_pending_updates: false }).catch((e) => console.error('deleteWebhook', e.message));
+  await setupMenuButton(deps).catch((e) => console.error('setChatMenuButton failed (APP_URL must be https):', e.message));
   const me = await deps.tg.call('getMe').catch((e) => { console.error('getMe failed (check BOT_TOKEN):', e.message); return null; });
   if (me) console.log(`Connected as @${me.username}. Send /help to this bot.`);
 
@@ -1419,5 +1452,5 @@ if (isMain) {
 
 export {
   loadConfig, openStore, parseWebAppData, parseAmount, parseQty, buildDashboard, buildBalances, buildDailyClose,
-  saveDelivery, savePayment, handleUpdate, handleCallback, receiptNo, localDayKey, createMoySklad,
+  saveDelivery, savePayment, handleUpdate, handleCallback, receiptNo, localDayKey, createMoySklad, setupMenuButton,
 };

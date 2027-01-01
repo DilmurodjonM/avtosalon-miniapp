@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="uz-Cyrl">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
@@ -46,53 +46,63 @@
 </style>
 </head>
 <body>
-<h1 id="title">Новый акт</h1>
+<h1 id="title"></h1>
 <p class="sub" id="sub"></p>
 
 <div id="contractBlock">
-  <div class="label">Договор</div>
+  <div class="label">Шартнома</div>
   <div class="contracts" id="contracts"></div>
-  <p class="empty" id="noContracts" hidden>Договоров пока нет. Попросите администратора добавить их.</p>
+  <p class="empty" id="noContracts" hidden>Шартномалар ҳали йўқ. Администратордан қўшишни сўранг.</p>
+</div>
+
+<div id="contractFieldsBlock" hidden>
+  <div class="label">Шартнома коди (лотин ҳарфи, рақам ёки тире)</div>
+  <input id="ccode" autocomplete="off" autocapitalize="characters" maxlength="20" placeholder="масалан, K1">
+  <div class="label">Шартнома номи</div>
+  <input id="cname" autocomplete="off" maxlength="200" placeholder="масалан, Шоурум каркаси">
+  <div class="label">Пудратчи</div>
+  <input id="ccontractor" autocomplete="off" maxlength="200" placeholder="пудратчи номи">
 </div>
 
 <div id="workersBlock" hidden>
-  <div class="label">Людей на объекте сегодня</div>
-  <input id="workers" inputmode="numeric" autocomplete="off" placeholder="например, 12">
+  <div class="label">Бугун объектдаги одамлар сони</div>
+  <input id="workers" inputmode="numeric" autocomplete="off" placeholder="масалан, 12">
 </div>
 
 <div id="supplierBlock" hidden>
-  <div class="label">Поставщик</div>
-  <input id="supplier" list="sList" autocomplete="off" placeholder="название поставщика">
+  <div class="label">Етказиб берувчи</div>
+  <input id="supplier" list="sList" autocomplete="off" placeholder="етказиб берувчи номи">
   <datalist id="sList"></datalist>
+  <select id="supplierSel" hidden></select>
 </div>
 
 <div id="materialBlock" hidden>
   <div class="label">Материал</div>
-  <input id="material" list="mList" autocomplete="off" placeholder="например, цемент М500">
+  <input id="material" list="mList" autocomplete="off" placeholder="масалан, цемент М500">
   <datalist id="mList"></datalist>
-  <div class="label">Аналог (только если это замена другого материала)</div>
-  <input id="analog" list="mList" autocomplete="off" placeholder="основной материал, иначе оставьте пустым">
-  <div class="label">Единица и количество</div>
+  <div class="label">Аналог (фақат бошқа материал ўрнига бўлса)</div>
+  <input id="analog" list="mList" autocomplete="off" placeholder="асосий материал, бўлмаса бўш қолдиринг">
+  <div class="label">Ўлчов бирлиги ва миқдор</div>
   <div class="pair">
     <select id="unit"></select>
-    <input id="qty" inputmode="decimal" autocomplete="off" placeholder="например, 12,5">
+    <input id="qty" inputmode="decimal" autocomplete="off" placeholder="масалан, 12,5">
   </div>
-  <div class="label">Номер накладной (с бумаги, без него не принимается)</div>
-  <input id="noteNo" autocomplete="off" placeholder="например, 0457">
+  <div class="label">Накладной рақами (қоғоздан; ёзилмаса қабул қилинмайди)</div>
+  <input id="noteNo" autocomplete="off" placeholder="масалан, 0457">
 </div>
 
 <div id="amountBlock" hidden>
   <div class="label" id="amountLabel">Сумма (<span id="cur">UZS</span>)</div>
-  <input id="amount" inputmode="numeric" autocomplete="off" placeholder="например, 400 000">
+  <input id="amount" inputmode="numeric" autocomplete="off" placeholder="масалан, 400 000">
 </div>
 
 <div id="dateBlock" hidden>
-  <div class="label">Дата</div>
+  <div class="label">Сана</div>
   <input id="day" type="date">
 </div>
 
 <div id="textBlock">
-  <div class="label" id="descLabel">Описание</div>
+  <div class="label" id="descLabel">Изоҳ</div>
   <textarea id="text" maxlength="300" placeholder=""></textarea>
   <div class="quick" id="quick"></div>
 </div>
@@ -104,8 +114,8 @@
 
 <div class="err" id="err"></div>
 <div class="actions">
-  <button class="primary" id="send" disabled>Отправить</button>
-  <button class="secondary" id="cancel">Отмена</button>
+  <button class="primary" id="send" disabled>Юбориш</button>
+  <button class="secondary" id="cancel">Бекор қилиш</button>
 </div>
 
 <script>
@@ -114,7 +124,7 @@
   if (tg) { tg.ready(); tg.expand(); }
 
   const params = new URLSearchParams(location.search);
-  const KINDS = ['act', 'expense', 'report', 'delivery', 'payment'];
+  const KINDS = ['act', 'expense', 'report', 'delivery', 'payment', 'contract'];
   const kind = KINDS.includes(params.get('kind')) ? params.get('kind') : 'act';
   const contracts = (params.get('c') || '').split(';').filter(Boolean).map(s => {
     const i = s.indexOf('|');
@@ -122,7 +132,8 @@
   });
   const suppliers = (params.get('s') || '').split(';').filter(Boolean);
   const materials = (params.get('m') || '').split(';').filter(Boolean);
-  const UNITS = ['шт', 'кг', 'т', 'м³', 'м²', 'м', 'л', 'мешок', 'рулон'];
+  // Ўлчов бирликлари: fixed list, so the form uses a dropdown.
+  const UNITS = ['дона', 'кг', 'т', 'м³', 'м²', 'м', 'л', 'қоп', 'рулон'];
 
   let chosen = null;
   const $ = id => document.getElementById(id);
@@ -130,11 +141,12 @@
   const show = (id, on) => { $(id).hidden = !on; };
 
   const TEXT = {
-    act:      { title: 'Новый акт', sub: 'Выберите договор, введите сумму и опишите работу. Администратор утвердит акт.', desc: 'Какая работа выполнена', amount: 'Сумма' },
-    expense:  { title: 'Новый расход', sub: 'Выберите договор, введите сумму и на что была оплата.', desc: 'На что оплата', amount: 'Сумма' },
-    report:   { title: 'Отчёт за день', sub: 'Выберите объект, укажите людей и коротко опишите, что сделано сегодня.', desc: 'Что сделано сегодня' },
-    delivery: { title: 'Поставка материалов', sub: 'Запишите, что привезли. Номер накладной с бумаги обязателен.', amount: 'Сумма поставки' },
-    payment:  { title: 'Оплата поставщику', sub: 'Каждая оплата получает номер квитанции. Поставщик подписывает её.', desc: 'Примечание (необязательно)', amount: 'Сумма оплаты' },
+    act:      { title: 'Янги акт', sub: 'Шартномани танланг, суммани киритинг ва ишни ёзинг. Акт аввал прораб, кейин администратор томонидан тасдиқланади.', desc: 'Бажарилган иш', amount: 'Сумма' },
+    expense:  { title: 'Янги харажат', sub: 'Шартномани танланг, суммани киритинг ва тўлов нима учунлигини ёзинг.', desc: 'Нима учун тўлов', amount: 'Сумма' },
+    report:   { title: 'Кунлик ҳисобот', sub: 'Объектни танланг, одамлар сонини ва бугун нима қилинганини қисқача ёзинг.', desc: 'Бугун нима қилинди' },
+    delivery: { title: 'Материал етказиб бериш', sub: 'Нима келтирилганини ёзинг. Қоғоздаги накладной рақами мажбурий.', desc: 'Изоҳ (ихтиёрий)', amount: 'Етказиб бериш суммаси' },
+    payment:  { title: 'Етказиб берувчига тўлов', sub: 'Ҳар бир тўлов квитанция рақамини олади. Етказиб берувчи уни имзолайди.', desc: 'Изоҳ (ихтиёрий)', amount: 'Тўлов суммаси' },
+    contract: { title: 'Янги шартнома', sub: 'Шартнома маълумотларини киритинг. Администратор тасдиқлагунча акт ва харажат киритиб бўлмайди.', desc: 'Изоҳ (ихтиёрий)', amount: 'Шартнома суммаси' },
   };
   const T = TEXT[kind];
   $('title').textContent = T.title;
@@ -143,18 +155,20 @@
   $('descLabel').textContent = T.desc || '';
 
   const quickTexts = kind === 'act'
-    ? ['Бетон', 'Кладка', 'Арматура', 'Электрика', 'Сантехника', 'Отделка']
-    : kind === 'expense' ? ['Кабель', 'Топливо', 'Инструмент', 'Доставка', 'Материалы'] : [];
+    ? ['Бетон', 'Терилиш', 'Арматура', 'Электр', 'Сантехника', 'Пардоз']
+    : kind === 'expense' ? ['Кабель', 'Ёқилғи', 'Асбоб-ускуна', 'Етказиб бериш', 'Материаллар'] : [];
 
   // Which blocks each form shows.
   const layout = {
     act:      { contract: 1, amount: 1, text: 1 },
     expense:  { contract: 1, amount: 1, text: 1 },
     report:   { contract: 1, workers: 1, text: 1 },
-    delivery: { supplier: 1, material: 1, amount: 1, date: 1, confirm: 1 },
+    delivery: { supplier: 1, material: 1, amount: 1, date: 1, text: 1, confirm: 1 },
     payment:  { supplier: 1, amount: 1, date: 1, text: 1, confirm: 1 },
+    contract: { contractFields: 1, amount: 1, text: 1 },
   }[kind];
   show('contractBlock', !!layout.contract);
+  show('contractFieldsBlock', !!layout.contractFields);
   show('workersBlock', !!layout.workers);
   show('supplierBlock', !!layout.supplier);
   show('materialBlock', !!layout.material);
@@ -162,10 +176,20 @@
   show('dateBlock', !!layout.date);
   show('textBlock', !!layout.text);
   show('confirmBlock', !!layout.confirm);
-  if (kind === 'delivery') $('confirmText').textContent = 'Это отдельная поставка (не дубль предыдущей).';
-  if (kind === 'payment') $('confirmText').textContent = 'Это отдельная оплата: аванс или не дубль предыдущей.';
-  if (!layout.text) $('quick').hidden = true;
+  if (kind === 'delivery') $('confirmText').textContent = 'Бу алоҳида етказиб бериш (дубль эмас).';
+  if (kind === 'payment') $('confirmText').textContent = 'Бу алоҳида тўлов: аванс ёки дубль эмас.';
+  $('quick').hidden = quickTexts.length === 0;
   if (!contracts.length && layout.contract) $('noContracts').hidden = false;
+
+  // Payment: the supplier must already exist in the bot, so it is a dropdown.
+  if (kind === 'payment') {
+    $('supplier').hidden = true;
+    $('supplierSel').hidden = false;
+    $('supplierSel').appendChild(new Option('— танланг —', ''));
+    suppliers.forEach(name => $('supplierSel').appendChild(new Option(name, name)));
+    if (!suppliers.length) $('err').textContent = 'Етказиб берувчилар ҳали йўқ. Аввал поставка киритинг.';
+  }
+  const supplierEl = () => (kind === 'payment' ? $('supplierSel') : $('supplier'));
 
   // Date: today by default, up to 30 days back. Empty on the server means today.
   const pad = n => String(n).padStart(2, '0');
@@ -175,7 +199,7 @@
   $('day').max = iso(now);
   $('day').min = iso(new Date(now.getTime() - 30 * 86400000));
 
-  suppliers.forEach(name => $('sList').appendChild(new Option(name, name)));
+  suppliers.forEach(name => { if (kind !== 'payment') $('sList').appendChild(new Option(name, name)); });
   materials.forEach(name => $('mList').appendChild(new Option(name, name)));
   UNITS.forEach(u => $('unit').appendChild(new Option(u, u)));
 
@@ -211,9 +235,11 @@
     $('amount').value = digits ? fmt(digits) : '';
     check();
   });
-  ['supplier', 'material', 'analog', 'qty', 'noteNo', 'text'].forEach(id => $(id).addEventListener('input', check));
+  ['supplier', 'supplierSel', 'material', 'analog', 'qty', 'noteNo', 'text', 'ccode', 'cname', 'ccontractor'].forEach(id => $(id).addEventListener('input', check));
+  $('supplierSel').addEventListener('change', check);
   $('unit').addEventListener('change', check);
   $('day').addEventListener('change', check);
+  $('confirm').addEventListener('change', check);
 
   const clean = s => s.replace(/\s+/g, ' ').trim();
   function amountValue() {
@@ -238,35 +264,45 @@
   // Checks the form on the phone and builds the payload. The bot checks it again.
   function build() {
     const text = clean($('text').value);
+    if (kind === 'contract') {
+      const code = $('ccode').value.trim().toUpperCase();
+      const name = clean($('cname').value);
+      const contractor = clean($('ccontractor').value);
+      if (!/^[A-Z0-9-]{1,20}$/.test(code)) return { error: 'Шартнома коди: лотин ҳарфи, рақам ёки тире (20 гача).' };
+      if (!name) return { error: 'Шартнома номини киритинг.' };
+      if (!contractor) return { error: 'Пудратчи номини киритинг.' };
+      if (amountValue() === null) return { error: 'Суммани бутун сон билан киритинг.' };
+      return { payload: { kind, code, name, contractor, total: amountValue(), note: text } };
+    }
     if (kind === 'delivery') {
       const supplier = clean($('supplier').value);
       const material = clean($('material').value);
       const noteNo = clean($('noteNo').value);
-      if (!supplier) return { error: 'Укажите поставщика.' };
-      if (!material) return { error: 'Укажите материал.' };
-      if (qtyValue() === null) return { error: 'Укажите количество (больше нуля).' };
-      if (amountValue() === null) return { error: 'Введите сумму целым числом.' };
-      if (!noteNo) return { error: 'Введите номер накладной. Без него поставка не принимается.' };
+      if (!supplier) return { error: 'Етказиб берувчини киритинг.' };
+      if (!material) return { error: 'Материални киритинг.' };
+      if (qtyValue() === null) return { error: 'Миқдорни киритинг (нолдан катта).' };
+      if (amountValue() === null) return { error: 'Суммани бутун сон билан киритинг.' };
+      if (!noteNo) return { error: 'Накладной рақамини киритинг. Ёзилмаса поставка қабул қилинмайди.' };
       return { payload: {
         kind, supplier, material, analog: clean($('analog').value), unit: $('unit').value,
         qty: $('qty').value.trim(), amount: amountValue(), note_no: noteNo,
-        date: $('day').value, confirm: $('confirm').checked,
+        date: $('day').value, note: text, confirm: $('confirm').checked,
       } };
     }
     if (kind === 'payment') {
-      const supplier = clean($('supplier').value);
-      if (!supplier) return { error: 'Укажите поставщика.' };
-      if (amountValue() === null) return { error: 'Введите сумму целым числом.' };
+      const supplier = clean(supplierEl().value);
+      if (!supplier) return { error: 'Етказиб берувчини танланг.' };
+      if (amountValue() === null) return { error: 'Суммани бутун сон билан киритинг.' };
       return { payload: { kind, supplier, amount: amountValue(), note: text, date: $('day').value, confirm: $('confirm').checked } };
     }
-    if (!chosen) return { error: 'Выберите договор.' };
+    if (!chosen) return { error: 'Шартномани танланг.' };
     if (kind === 'report') {
-      if (workersValue() === null) return { error: 'Укажите число людей (0–999).' };
-      if (!text) return { error: 'Напишите, что сделано сегодня.' };
+      if (workersValue() === null) return { error: 'Одамлар сонини киритинг (0–999).' };
+      if (!text) return { error: 'Бугун нима қилинганини ёзинг.' };
       return { payload: { kind, code: chosen, workers: workersValue(), text } };
     }
-    if (amountValue() === null) return { error: 'Введите сумму целым числом.' };
-    if (!text) return { error: 'Напишите короткое описание.' };
+    if (amountValue() === null) return { error: 'Суммани бутун сон билан киритинг.' };
+    if (!text) return { error: 'Қисқа тавсиф ёзинг.' };
     return { payload: { kind, code: chosen, amount: amountValue(), text } };
   }
 
@@ -279,9 +315,9 @@
 
   function send(payload) {
     if (tg && tg.sendData) {
-      tg.sendData(payload); // Telegram закроет форму, а бот запишет данные.
+      tg.sendData(payload); // Telegram ёпади, бот маълумотни сақлайди.
     } else {
-      $('err').textContent = 'Откройте эту форму из Telegram-бота, чтобы отправить.';
+      $('err').textContent = 'Ушбу формани Telegram ботидан очинг.';
     }
   }
   $('cancel').onclick = () => (tg ? tg.close() : history.back());
