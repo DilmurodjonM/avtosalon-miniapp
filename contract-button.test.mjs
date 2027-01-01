@@ -85,7 +85,7 @@ test('controller contract is pending; admins are asked to approve; act is blocke
   await press(deps, 5, `contract:approve:${c.id}`);
   assert.equal(deps.db.getContract('K3').status, 'active');
   await text(deps, 3, '/act K3 1000 Бетон');
-  assert.match(sent.at(-1).text, /отправлен администратору/);
+  assert.match(sent.at(-1).text, /создан/);
 });
 
 test('controller cannot approve; rejected contract blocks expenses', async () => {

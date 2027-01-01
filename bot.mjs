@@ -48,7 +48,7 @@ const PERMS = {
   admin: new Set(['contract.create', 'contract.propose', 'budget.set', 'act.submit', 'act.approve', 'expense.add', 'sync.retry', 'view',
     'delivery.add', 'payment.add', 'close.day']),
   accountant: new Set(['expense.add', 'view', 'payment.add', 'close.day']),
-  foreman: new Set(['act.submit', 'view', 'delivery.add']),
+  foreman: new Set(['act.submit', 'act.confirm', 'view', 'delivery.add']),
   // Controller (Shavkat): may propose a contract; it stays pending until an admin approves it.
   controller: new Set(['contract.propose', 'view']),
 };
@@ -298,6 +298,11 @@ function openStore(file) {
   const contractCols = db.prepare('PRAGMA table_info(contracts)').all().map((c) => c.name);
   if (!contractCols.includes('status')) db.exec("ALTER TABLE contracts ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
   if (!contractCols.includes('created_by')) db.exec('ALTER TABLE contracts ADD COLUMN created_by INTEGER');
+  const actCols = db.prepare('PRAGMA table_info(acts)').all().map((c) => c.name);
+  if (!actCols.includes('paid_by')) db.exec('ALTER TABLE acts ADD COLUMN paid_by INTEGER');
+  if (!actCols.includes('paid_at')) db.exec('ALTER TABLE acts ADD COLUMN paid_at TEXT');
+  if (!actCols.includes('confirmed_by')) db.exec('ALTER TABLE acts ADD COLUMN confirmed_by INTEGER');
+  if (!actCols.includes('confirmed_at')) db.exec('ALTER TABLE acts ADD COLUMN confirmed_at TEXT');
 
   const now = () => new Date().toISOString();
   const q = (sql) => db.prepare(sql);
@@ -347,6 +352,21 @@ function openStore(file) {
     pendingActs() {
       return q(`SELECT a.*, c.code FROM acts a JOIN contracts c ON c.id=a.contract_id
                 WHERE a.status='pending' ORDER BY a.id`).all();
+    },
+    // Step 1 of the payment chain: the foreman confirms the work is done.
+    confirmAct(id, by) {
+      return q(`UPDATE acts SET confirmed_by=?, confirmed_at=? WHERE id=? AND status='pending' AND confirmed_at IS NULL`)
+        .run(by, now(), id).changes;
+    },
+    // Step 3: the accountant pays. Only an approved, confirmed act that is not paid yet.
+    markActPaid(id, by) {
+      return q(`UPDATE acts SET paid_by=?, paid_at=? WHERE id=? AND status='approved'
+                AND confirmed_at IS NOT NULL AND decided_by IS NOT NULL AND paid_at IS NULL`)
+        .run(by, now(), id).changes;
+    },
+    approvedUnpaidActs() {
+      return q(`SELECT a.*, c.code FROM acts a JOIN contracts c ON c.id=a.contract_id
+                WHERE a.status='approved' AND a.paid_at IS NULL ORDER BY a.id`).all();
     },
 
     createPayment({ contract_id, act_id = null, kind, amount, note, created_by }) {
@@ -730,6 +750,17 @@ async function postDailyDashboard(deps, nowDate = new Date()) {
   return true;
 }
 
+// Step 1: the foreman confirms the work is done. Button goes to every foreman.
+async function notifyForemenOfAct(deps, act, contract) {
+  const cur = deps.cfg.currency;
+  const text = `Акт #${act.id} по ${contract.code} (${contract.name})\nСумма: ${money(act.amount, cur)}\n` +
+    `Работа: ${act.description}\nПодтвердите, что работа выполнена.`;
+  const extra = { reply_markup: { inline_keyboard: [[{ text: 'Работа выполнена', callback_data: `act:confirm:${act.id}` }]] } };
+  for (const id of holdersOf(deps.cfg, 'act.confirm')) {
+    deps.tg.sendMessage(id, text, extra).catch((e) => console.error('notify foreman failed', id, e.message));
+  }
+}
+
 async function notifyAdminsOfAct(deps, act, contract) {
   const cur = deps.cfg.currency;
   const caption = `Акт #${act.id} по ${contract.code} (${contract.name})\n` +
@@ -935,6 +966,11 @@ function buildDailyClose(deps, dayKey) {
   return lines.join('\n');
 }
 
+// Ids of everyone whose role carries the permission (used for payment notices).
+function holdersOf(cfg, perm) {
+  return [...cfg.roles].filter(([, role]) => can(role, perm)).map(([id]) => id);
+}
+
 // "Новый договор" step-by-step entry. Kept in memory: a restart cancels an unfinished entry.
 const contractFlows = new Map(); // userId -> { index, data }
 const CONTRACT_STEPS = [
@@ -1034,6 +1070,7 @@ function menuKeyboard(role, deps, allContracts) {
   if (can(role, 'view')) {
     rows.push([{ text: 'Сводка', callback_data: 'menu:dashboard' }, { text: 'Договоры', callback_data: 'menu:contracts' }]);
   }
+  if (can(role, 'payment.add')) rows.push([{ text: 'К оплате', callback_data: 'menu:topay' }]);
   if (can(role, 'close.day')) {
     rows.push([{ text: 'Поставщики', callback_data: 'menu:balances' }, { text: 'Сверка дня', callback_data: 'menu:close' }]);
   }
@@ -1144,11 +1181,10 @@ async function handleUpdate(update, deps) {
         contract_id: c.id, description: p.text, amount: p.amount, photo_file_id: photo, submitted_by: msg.from.id,
       });
       db.audit(msg.from.id, 'act.submit', `#${id} ${c.code} ${p.amount}`);
-      const act = db.getAct(id);
-      await notifyAdminsOfAct(deps, act, c);
+      await notifyForemenOfAct(deps, db.getAct(id), c);
       const budget = checkBudget(c.total, db.spent(c.id), p.amount);
       const warn = budget.ok ? '' : `\nВнимание: сумма больше остатка бюджета. Сначала администратор должен повысить бюджет.`;
-      return reply(`Акт #${id} по ${c.code} отправлен администратору на утверждение.${warn}`);
+      return reply(`Акт #${id} по ${c.code} создан. Прораб должен подтвердить выполнение, потом акт уйдёт администратору.${warn}`);
     }
 
     case 'expense': {
@@ -1234,6 +1270,15 @@ async function handleCallback(cb, deps) {
       ).join('\n'));
     }
     if (action === 'balances') return deps.tg.sendMessage(chatId, buildBalances(deps));
+    if (action === 'topay') {
+      if (!can(role, 'payment.add')) return answer('Нет доступа.', true);
+      const acts = deps.db.approvedUnpaidActs();
+      if (!acts.length) return deps.tg.sendMessage(chatId, 'Утверждённых актов к оплате нет.');
+      const rowsKb = acts.map((a) => [{
+        text: `Оплатить #${a.id} ${a.code} · ${money(a.amount, deps.cfg.currency)}`, callback_data: `pay:pay:${a.id}`,
+      }]);
+      return deps.tg.sendMessage(chatId, 'Акты к оплате (утверждены администратором):', { reply_markup: { inline_keyboard: rowsKb } });
+    }
     if (action === 'close') {
       if (!can(role, 'close.day')) return answer('Сверку делает бухгалтер или администратор.', true);
       const day = localDayKey(new Date(), deps.cfg.timeZone);
@@ -1253,12 +1298,46 @@ async function handleCallback(cb, deps) {
     await answer('День закрыт');
     return deps.tg.sendMessage(cb.message.chat.id, `День ${day} закрыт.`);
   }
+  if (kind === 'pay') {
+    if (action !== 'pay') return answer('Неизвестное действие');
+    if (!can(role, 'payment.add')) return answer('Оплачивать может только бухгалтер.', true);
+    const actId = Number(idStr);
+    const act = deps.db.getAct(actId);
+    if (!act) return answer('Акт не найден.', true);
+    if (act.paid_at) return answer('Уже оплачено.', true);
+    if (!act.confirmed_at) return answer('Нет подтверждения прораба. Оплата запрещена.', true);
+    if (act.status !== 'approved' || !act.decided_by) return answer('Нет утверждения администратора. Оплата запрещена.', true);
+    // Step 3 must be a different person from step 2.
+    if (cb.from.id === act.decided_by) return answer('Оплату не может провести тот же, кто утвердил акт.', true);
+    const contract = deps.db.getContractById(act.contract_id);
+    if (!deps.db.markActPaid(actId, cb.from.id)) return answer('Оплата не записана. Проверьте статус акта.', true);
+    const payId = deps.db.createPayment({
+      contract_id: contract.id, act_id: actId, kind: 'act', amount: act.amount,
+      note: `Act #${actId}: ${act.description}`, created_by: cb.from.id,
+    });
+    deps.db.audit(cb.from.id, 'act.pay', `#${actId} payment #${payId}`);
+    const status = await syncPayment(deps, payId);
+    await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contract.code} оплачен. МойСклад: ${status}.`).catch(() => {});
+    return answer(`Оплачено. МойСклад: ${status}`);
+  }
   if (kind !== 'act') return answer('Неизвестное действие');
-  if (!can(role, 'act.approve')) return answer('Утверждать акты может только администратор.', true);
-
   const actId = Number(idStr);
   const act = deps.db.getAct(actId);
+
+  if (action === 'confirm') {
+    if (!can(role, 'act.confirm')) return answer('Подтверждает выполнение прораб.', true);
+    if (!act || act.status !== 'pending' || act.confirmed_at) return answer('Уже подтверждено или не найдено.', true);
+    deps.db.confirmAct(actId, cb.from.id);
+    deps.db.audit(cb.from.id, 'act.confirm', `#${actId}`);
+    const contractC = deps.db.getContractById(act.contract_id);
+    await notifyAdminsOfAct(deps, deps.db.getAct(actId), contractC);
+    await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contractC.code} подтверждён прорабом. Отправлен администратору.`).catch(() => {});
+    return answer('Подтверждено');
+  }
+
+  if (!can(role, 'act.approve')) return answer('Утверждать акты может только администратор.', true);
   if (!act || act.status !== 'pending') return answer('Уже решено или не найдено.', true);
+  if (!act.confirmed_at) return answer('Нет подтверждения прораба. Сначала прораб подтверждает выполнение.', true);
   const contract = deps.db.getContractById(act.contract_id);
   const cur = deps.cfg.currency;
 
@@ -1275,14 +1354,11 @@ async function handleCallback(cb, deps) {
       return answer(`Превышен бюджет. Остаток ${money(budget.remaining, cur)}. Администратор должен повысить бюджет (/budget ${contract.code} Сумма).`, true);
     }
     deps.db.decideAct(actId, 'approved', cb.from.id);
-    const payId = deps.db.createPayment({
-      contract_id: contract.id, act_id: actId, kind: 'act', amount: act.amount,
-      note: `Act #${actId}: ${act.description}`, created_by: cb.from.id,
-    });
-    deps.db.audit(cb.from.id, 'act.approve', `#${actId} payment #${payId}`);
-    const status = await syncPayment(deps, payId);
-    await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contract.code} утверждён. МойСклад: ${status}.`).catch(() => {});
-    return answer(`Утверждено. МойСклад: ${status}`);
+    deps.db.audit(cb.from.id, 'act.approve', `#${actId}`);
+    const msg = `Акт #${actId} по ${contract.code} (${money(act.amount, cur)}) утверждён. Ожидает оплаты бухгалтера.`;
+    await deps.tg.sendMessage(act.submitted_by, msg).catch(() => {});
+    for (const id of holdersOf(deps.cfg, 'payment.add')) deps.tg.sendMessage(id, msg).catch(() => {});
+    return answer('Утверждено. Ждёт оплаты бухгалтера.');
   }
   return answer('Неизвестное действие');
 }
