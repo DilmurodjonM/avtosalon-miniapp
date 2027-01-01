@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
@@ -33,24 +33,24 @@
 </style>
 </head>
 <body>
-<h1 id="title">New act</h1>
-<p class="sub" id="sub">Pick the contract, enter the amount and describe the work.</p>
+<h1 id="title">Новый акт</h1>
+<p class="sub" id="sub">Выберите договор, введите сумму и опишите работу.</p>
 
-<div class="label">Contract</div>
+<div class="label">Договор</div>
 <div class="contracts" id="contracts"></div>
-<p class="empty" id="noContracts" hidden>No contracts yet. Ask the admin to add them.</p>
+<p class="empty" id="noContracts" hidden>Договоров пока нет. Попросите администратора добавить их.</p>
 
-<div class="label">Amount (<span id="cur">UZS</span>)</div>
-<input id="amount" inputmode="numeric" autocomplete="off" placeholder="e.g. 400 000">
+<div class="label">Сумма (<span id="cur">UZS</span>)</div>
+<input id="amount" inputmode="numeric" autocomplete="off" placeholder="например, 400 000">
 
-<div class="label" id="descLabel">Description</div>
-<textarea id="text" maxlength="300" placeholder="e.g. Concrete for columns, axis B"></textarea>
+<div class="label" id="descLabel">Описание</div>
+<textarea id="text" maxlength="300" placeholder="например, бетон для колонн, ось B"></textarea>
 <div class="quick" id="quick"></div>
 
 <div class="err" id="err"></div>
 <div class="actions">
-  <button class="primary" id="send" disabled>Send</button>
-  <button class="secondary" id="cancel">Cancel</button>
+  <button class="primary" id="send" disabled>Отправить</button>
+  <button class="secondary" id="cancel">Отмена</button>
 </div>
 
 <script>
@@ -65,18 +65,18 @@
     return { code: s.slice(0, i), name: s.slice(i + 1) };
   });
   const quickTexts = kind === 'act'
-    ? ['Concrete', 'Blockwork', 'Rebar', 'Electrical', 'Plumbing', 'Finishing']
-    : ['Cable', 'Fuel', 'Tools', 'Transport', 'Materials'];
+    ? ['Бетон', 'Кладка', 'Арматура', 'Электрика', 'Сантехника', 'Отделка']
+    : ['Кабель', 'Топливо', 'Инструмент', 'Доставка', 'Материалы'];
 
   let chosen = null;
   const $ = id => document.getElementById(id);
   const fmt = n => n.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
 
-  $('title').textContent = kind === 'act' ? 'New act' : 'New expense';
-  $('descLabel').textContent = kind === 'act' ? 'What work was done' : 'What was paid for';
+  $('title').textContent = kind === 'act' ? 'Новый акт' : 'Новый расход';
+  $('descLabel').textContent = kind === 'act' ? 'Какая работа выполнена' : 'На что оплата';
   $('sub').textContent = kind === 'act'
-    ? 'Pick the contract, enter the amount and describe the work. The admin will approve it.'
-    : 'Pick the contract, enter the amount and what it was for.';
+    ? 'Выберите договор, введите сумму и опишите работу. Администратор утвердит акт.'
+    : 'Выберите договор, введите сумму и на что была оплата.';
   if (!contracts.length) $('noContracts').hidden = false;
 
   contracts.forEach(c => {
@@ -123,14 +123,14 @@
     $('err').textContent = '';
     const text = $('text').value.replace(/\s+/g, ' ').trim();
     const amount = amountValue();
-    if (!chosen) return ($('err').textContent = 'Pick a contract.');
-    if (!amount) return ($('err').textContent = 'Enter the amount in whole numbers.');
-    if (!text) return ($('err').textContent = 'Write a short description.');
+    if (!chosen) return ($('err').textContent = 'Выберите договор.');
+    if (!amount) return ($('err').textContent = 'Введите сумму целым числом.');
+    if (!text) return ($('err').textContent = 'Напишите короткое описание.');
     const payload = JSON.stringify({ kind, code: chosen, amount, text });
     if (tg && tg.sendData) {
-      tg.sendData(payload); // Telegram closes the form and the bot records it.
+      tg.sendData(payload); // Telegram закроет форму, а бот запишет данные.
     } else {
-      $('err').textContent = 'Open this form from the Telegram bot to send it.';
+      $('err').textContent = 'Откройте эту форму из Telegram-бота, чтобы отправить.';
     }
   };
   $('cancel').onclick = () => (tg ? tg.close() : history.back());
