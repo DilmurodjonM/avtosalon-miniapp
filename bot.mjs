@@ -1,0 +1,1240 @@
+// Avtosalon control bot: single-file build. Run with: node bot.mjs
+// Needs Node 22.13 or newer. No npm install required.
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+// ---- src/config.js ----
+const ROLES = new Set(['admin', 'accountant', 'foreman']);
+
+// ROLE_IDS="admin:111,foreman:222,accountant:333"
+function parseRoles(s) {
+  const map = new Map();
+  for (const part of s.split(',').map((x) => x.trim()).filter(Boolean)) {
+    const [role, id] = part.split(':').map((x) => x.trim());
+    if (!ROLES.has(role) || !/^\d+$/.test(id ?? '')) throw new Error(`Bad ROLE_IDS entry: "${part}"`);
+    map.set(Number(id), role);
+  }
+  return map;
+}
+
+function loadConfig(env = process.env) {
+  if (!env.BOT_TOKEN) throw new Error('BOT_TOKEN is required');
+  return {
+    botToken: env.BOT_TOKEN,
+    dbPath: env.DB_PATH || './data/app.db',
+    currency: env.CURRENCY || 'UZS',
+    timeZone: env.TIME_ZONE || 'Asia/Tashkent',
+    dashboardHour: Number(env.DASHBOARD_HOUR ?? 18), // local hour for the daily post
+    appUrl: env.APP_URL || '', // https URL of the Mini App (mini-app/index.html), optional
+    weeklyDay: env.WEEKLY_DAY || 'Sat', // day of the weekly summary (en short name: Mon, Tue, ... Sun)
+    roles: parseRoles(env.ROLE_IDS || ''),
+    ms: {
+      token: env.MS_TOKEN || '',
+      baseUrl: env.MS_BASE_URL || 'https://api.moysklad.ru/api/remap/1.2',
+      organizationName: env.MS_ORGANIZATION || '',
+      expenseItemName: env.MS_EXPENSE_ITEM || '',
+      docType: env.MS_DOC_TYPE || 'paymentout', // or 'cashout'
+      applicable: (env.MS_APPLICABLE || 'true') === 'true',
+      timeZone: env.TIME_ZONE || 'Asia/Tashkent',
+    },
+  };
+}
+// ---- src/domain.js ----
+// Pure business rules. No I/O, so they are easy to test.
+
+const PERMS = {
+  admin: new Set(['contract.create', 'budget.set', 'act.submit', 'act.approve', 'expense.add', 'sync.retry', 'view',
+    'delivery.add', 'payment.add', 'close.day']),
+  accountant: new Set(['expense.add', 'view', 'payment.add', 'close.day']),
+  foreman: new Set(['act.submit', 'view', 'delivery.add']),
+};
+
+function can(role, perm) {
+  return PERMS[role]?.has(perm) ?? false;
+}
+
+// Whole currency units only (UZS has no practical minor unit for site work).
+function parseAmount(s) {
+  if (typeof s !== 'string') return null;
+  const clean = s.replace(/[\s,_]/g, '');
+  if (!/^\d+$/.test(clean)) return null;
+  const n = Number(clean);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function isValidCode(code) {
+  return /^[A-Z0-9-]{1,20}$/.test(code);
+}
+
+// "/contract add CODE | Name | Contractor | Total"
+function parseContractArgs(args) {
+  const parts = args.split('|').map((p) => p.trim());
+  if (parts.length !== 4) return null;
+  const [rawCode, name, contractor, rawTotal] = parts;
+  const code = rawCode.toUpperCase();
+  const total = parseAmount(rawTotal);
+  if (!isValidCode(code) || !name || !contractor || total === null) return null;
+  return { code, name, contractor, total };
+}
+
+// "CODE Amount Text..." used by /act and /expense
+function parseEntryArgs(args) {
+  const m = args.trim().match(/^(\S+)\s+(\S+)\s+([\s\S]+)$/);
+  if (!m) return null;
+  const code = m[1].toUpperCase();
+  const amount = parseAmount(m[2]);
+  const text = m[3].trim();
+  if (!isValidCode(code) || amount === null || !text) return null;
+  return { code, amount, text };
+}
+
+// Mini App payload: {"kind":"act"|"expense","code":"K1","amount":400000,"text":"Concrete"}
+// Returns a clean object, or null when anything is missing or wrong.
+// Trimmed text, or null when empty or longer than max.
+function cleanText(v, max) {
+  if (typeof v !== 'string') return null;
+  const t = v.replace(/\s+/g, ' ').trim();
+  return t && t.length <= max ? t : null;
+}
+
+// Quantity with up to 3 decimals. Accepts "12,5" and "12.5".
+function parseQty(s) {
+  if (typeof s !== 'string' && typeof s !== 'number') return null;
+  const clean = String(s).trim().replace(/\s/g, '').replace(',', '.');
+  if (!/^\d+(\.\d{1,3})?$/.test(clean)) return null;
+  const n = Number(clean);
+  return n > 0 && n <= 1e9 ? n : null;
+}
+
+// Delivery note numbers: letters, digits, space . / _ - (max 40 chars).
+const NOTE_RE = /^[\p{L}\p{N}][\p{L}\p{N} ./_-]{0,39}$/u;
+
+function dayDiff(a, b) { // whole days from a to b
+  return (Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000;
+}
+
+// Entry day: empty means today. Otherwise YYYY-MM-DD, from 30 days back up to today.
+function checkDay(v, todayKey) {
+  if (v === undefined || v === null || v === '') return todayKey;
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`))) return null;
+  const back = dayDiff(v, todayKey);
+  return back >= 0 && back <= 30 ? v : null;
+}
+
+function parseDeliveryData(d, todayKey) {
+  const supplier = cleanText(d.supplier, 80);
+  const material = cleanText(d.material, 80);
+  const analog = d.analog ? cleanText(d.analog, 80) : null;
+  const unit = d.unit ? cleanText(d.unit, 10) : '';
+  const qty = parseQty(d.qty);
+  const amount = parseAmount(String(d.amount ?? ''));
+  const noteNo = typeof d.note_no === 'string' && NOTE_RE.test(d.note_no.trim()) ? d.note_no.trim() : null;
+  const day = checkDay(d.date, todayKey);
+  if (!supplier || !material || qty === null || amount === null || !noteNo || day === null) return null;
+  if (d.analog && !analog) return null;
+  if (unit === null) return null;
+  return { kind: 'delivery', supplier, material, analog, unit, qty, amount, note_no: noteNo, date: day, confirm: d.confirm === true };
+}
+
+function parsePaymentData(d, todayKey) {
+  const supplier = cleanText(d.supplier, 80);
+  const amount = parseAmount(String(d.amount ?? ''));
+  const note = d.note ? cleanText(d.note, 200) : '';
+  const day = checkDay(d.date, todayKey);
+  if (!supplier || amount === null || note === null || day === null) return null;
+  return { kind: 'payment', supplier, amount, note, date: day, confirm: d.confirm === true };
+}
+
+// todayKey: "YYYY-MM-DD" in the business time zone (used for default and limit of entry dates).
+function parseWebAppData(raw, todayKey = '1970-01-01') {
+  let d;
+  try { d = JSON.parse(raw); } catch { return null; }
+  if (!d || typeof d !== 'object') return null;
+  const kind = d.kind;
+  if (kind === 'delivery') return parseDeliveryData(d, todayKey);
+  if (kind === 'payment') return parsePaymentData(d, todayKey);
+  if (kind === 'report') {
+    const rc = typeof d.code === 'string' ? d.code.trim().toUpperCase() : '';
+    const workers = Number(d.workers);
+    const rt = typeof d.text === 'string' ? d.text.replace(/\s+/g, ' ').trim() : '';
+    if (!(rc === 'ALL' || isValidCode(rc))) return null;
+    if (!Number.isSafeInteger(workers) || workers < 0 || workers > 999) return null;
+    if (!rt || rt.length > 1000) return null;
+    return { kind, code: rc, workers, text: rt };
+  }
+  const code = typeof d.code === 'string' ? d.code.trim().toUpperCase() : '';
+  const amount = parseAmount(String(d.amount ?? ''));
+  const text = typeof d.text === 'string' ? d.text.replace(/\s+/g, ' ').trim() : '';
+  if (!['act', 'expense'].includes(kind) || !isValidCode(code) || amount === null || !text) return null;
+  if (text.length > 300) return null;
+  return { kind, code, amount, text };
+}
+
+function checkBudget(total, spent, amount) {
+  const remaining = total - spent;
+  return { ok: amount <= remaining, remaining };
+}
+
+function money(n, currency) {
+  return `${Number(n).toLocaleString('en-US')} ${currency}`;
+}
+
+// Simple text bar for the dashboard, e.g. [########--] 80%
+function progressBar(paid, total, width = 10) {
+  if (!total) return `[${'-'.repeat(width)}] 0%`;
+  const pct = Math.min(100, Math.round((paid / total) * 100));
+  const filled = Math.round((pct / 100) * width);
+  return `[${'#'.repeat(filled)}${'-'.repeat(width - filled)}] ${pct}%`;
+}
+// ---- src/db.js ----
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS contracts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  contractor TEXT NOT NULL,
+  total INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS acts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contract_id INTEGER NOT NULL REFERENCES contracts(id),
+  description TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  photo_file_id TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  submitted_by INTEGER NOT NULL,
+  decided_by INTEGER,
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE TABLE IF NOT EXISTS payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contract_id INTEGER NOT NULL REFERENCES contracts(id),
+  act_id INTEGER REFERENCES acts(id),
+  kind TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created_by INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  ms_status TEXT NOT NULL DEFAULT 'pending',
+  ms_id TEXT,
+  ms_error TEXT,
+  ms_attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contract_code TEXT NOT NULL,
+  workers INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  submitted_by INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS suppliers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  created_at TEXT NOT NULL
+);
+-- One material list. analog_of_id points to the main item a substitute counts as.
+CREATE TABLE IF NOT EXISTS materials (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  analog_of_id INTEGER REFERENCES materials(id),
+  created_at TEXT NOT NULL
+);
+-- Goods received. Delivery note number is required and unique per supplier.
+CREATE TABLE IF NOT EXISTS deliveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+  material_id INTEGER NOT NULL REFERENCES materials(id),
+  qty REAL NOT NULL,
+  unit TEXT NOT NULL DEFAULT '',
+  amount INTEGER NOT NULL,
+  note_no TEXT NOT NULL,
+  delivered_on TEXT NOT NULL,
+  duplicate_ok INTEGER NOT NULL DEFAULT 0,
+  created_by INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(supplier_id, note_no)
+);
+-- Money paid to suppliers. Receipt number is derived from id (R-0001), signed by the supplier.
+CREATE TABLE IF NOT EXISTS supplier_payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+  amount INTEGER NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  paid_on TEXT NOT NULL,
+  duplicate_ok INTEGER NOT NULL DEFAULT 0,
+  created_by INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+-- Daily close by the accountant. Entries are refused for a closed day.
+CREATE TABLE IF NOT EXISTS day_closes (
+  day TEXT PRIMARY KEY,
+  closed_by INTEGER NOT NULL,
+  closed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  actor INTEGER,
+  action TEXT NOT NULL,
+  detail TEXT
+);
+`;
+
+function openStore(file) {
+  if (file !== ':memory:') mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec('PRAGMA foreign_keys = ON;');
+  if (file !== ':memory:') db.exec('PRAGMA journal_mode = WAL;');
+  db.exec(SCHEMA);
+
+  const now = () => new Date().toISOString();
+  const q = (sql) => db.prepare(sql);
+
+  return {
+    createContract({ code, name, contractor, total }) {
+      const r = q('INSERT INTO contracts (code,name,contractor,total,created_at) VALUES (?,?,?,?,?)')
+        .run(code, name, contractor, total, now());
+      return Number(r.lastInsertRowid);
+    },
+    setTotal(code, total) {
+      return q('UPDATE contracts SET total=? WHERE code=?').run(total, code).changes;
+    },
+    getContract(code) {
+      return q('SELECT * FROM contracts WHERE code=?').get(code) ?? null;
+    },
+    getContractById(id) {
+      return q('SELECT * FROM contracts WHERE id=?').get(id) ?? null;
+    },
+    listContracts() {
+      return q(`SELECT c.*, COALESCE((SELECT SUM(amount) FROM payments p WHERE p.contract_id=c.id),0) AS paid
+                FROM contracts c ORDER BY c.code`).all();
+    },
+    spent(contractId) {
+      return q('SELECT COALESCE(SUM(amount),0) AS s FROM payments WHERE contract_id=?').get(contractId).s;
+    },
+    recentPayments(contractId, limit = 5) {
+      return q('SELECT * FROM payments WHERE contract_id=? ORDER BY id DESC LIMIT ?').all(contractId, limit);
+    },
+
+    createAct({ contract_id, description, amount, photo_file_id, submitted_by }) {
+      const r = q(`INSERT INTO acts (contract_id,description,amount,photo_file_id,submitted_by,created_at)
+                   VALUES (?,?,?,?,?,?)`)
+        .run(contract_id, description, amount, photo_file_id ?? null, submitted_by, now());
+      return Number(r.lastInsertRowid);
+    },
+    getAct(id) {
+      return q('SELECT * FROM acts WHERE id=?').get(id) ?? null;
+    },
+    decideAct(id, status, actor) {
+      return q(`UPDATE acts SET status=?, decided_by=?, decided_at=? WHERE id=? AND status='pending'`)
+        .run(status, actor, now(), id).changes;
+    },
+    pendingActs() {
+      return q(`SELECT a.*, c.code FROM acts a JOIN contracts c ON c.id=a.contract_id
+                WHERE a.status='pending' ORDER BY a.id`).all();
+    },
+
+    createPayment({ contract_id, act_id = null, kind, amount, note, created_by }) {
+      const r = q(`INSERT INTO payments (contract_id,act_id,kind,amount,note,created_by,created_at)
+                   VALUES (?,?,?,?,?,?,?)`)
+        .run(contract_id, act_id, kind, amount, note, created_by, now());
+      return Number(r.lastInsertRowid);
+    },
+    getPayment(id) {
+      return q(`SELECT p.*, c.code, c.contractor FROM payments p JOIN contracts c ON c.id=p.contract_id
+                WHERE p.id=?`).get(id) ?? null;
+    },
+    setPaymentSync(id, { ms_status, ms_id = null, ms_error = null }) {
+      return q(`UPDATE payments SET ms_status=?, ms_id=COALESCE(?,ms_id), ms_error=?, ms_attempts=ms_attempts+1
+                WHERE id=?`).run(ms_status, ms_id, ms_error, id).changes;
+    },
+    unsynced() {
+      return q(`SELECT p.id FROM payments p
+                WHERE p.ms_status IN ('pending','failed') AND p.ms_attempts < 10 ORDER BY p.id`).all();
+    },
+    failedSyncCount() {
+      return q(`SELECT COUNT(*) AS n FROM payments WHERE ms_status='failed'`).get().n;
+    },
+
+    // Dashboard: everything that happened today (UTC date) and open items.
+    // sinceIso = UTC instant of local midnight, so "today" follows the business time zone.
+    dashboard(sinceIso) {
+      const countActs = (status) => q(`SELECT COUNT(*) AS n FROM acts WHERE status=? AND created_at>=?`)
+        .get(status, sinceIso).n;
+      const sumPaid = q(`SELECT COALESCE(SUM(amount),0) AS s, COUNT(*) AS n FROM payments
+                         WHERE created_at>=?`).get(sinceIso);
+      return {
+        actsSubmittedToday: q(`SELECT COUNT(*) AS n FROM acts WHERE created_at>=?`).get(sinceIso).n,
+        actsApprovedToday: countActs('approved'),
+        actsRejectedToday: countActs('rejected'),
+        pendingActs: q(`SELECT COUNT(*) AS n FROM acts WHERE status='pending'`).get().n,
+        paidToday: sumPaid.s,
+        paymentsToday: sumPaid.n,
+        failedSync: q(`SELECT COUNT(*) AS n FROM payments WHERE ms_status='failed'`).get().n,
+      };
+    },
+
+    createReport({ contract_code, workers, text, submitted_by }) {
+      const r = q('INSERT INTO reports (contract_code,workers,text,submitted_by,created_at) VALUES (?,?,?,?,?)')
+        .run(contract_code, workers, text, submitted_by, now());
+      return Number(r.lastInsertRowid);
+    },
+    reportsSince(sinceIso) {
+      return q('SELECT * FROM reports WHERE created_at>=? ORDER BY id').all(sinceIso);
+    },
+
+    // Suppliers and materials
+    findSupplier(name) {
+      return q('SELECT * FROM suppliers WHERE name=?').get(name) ?? null;
+    },
+    insertSupplier(name) {
+      return Number(q('INSERT INTO suppliers (name,created_at) VALUES (?,?)').run(name, now()).lastInsertRowid);
+    },
+    listSupplierNames() {
+      return q('SELECT name FROM suppliers ORDER BY name').all().map((r) => r.name);
+    },
+    findMaterial(name) {
+      return q('SELECT * FROM materials WHERE name=?').get(name) ?? null;
+    },
+    insertMaterial(name, analogOfId = null) {
+      return Number(q('INSERT INTO materials (name,analog_of_id,created_at) VALUES (?,?,?)')
+        .run(name, analogOfId, now()).lastInsertRowid);
+    },
+    setMaterialAnalog(id, analogOfId) {
+      return q('UPDATE materials SET analog_of_id=? WHERE id=?').run(analogOfId, id).changes;
+    },
+    aliasCount(id) {
+      return q('SELECT COUNT(*) AS n FROM materials WHERE analog_of_id=?').get(id).n;
+    },
+    listMaterialNames() {
+      return q('SELECT name FROM materials ORDER BY name').all().map((r) => r.name);
+    },
+
+    // Deliveries
+    findDeliveryNote(supplierId, noteNo) {
+      return q('SELECT * FROM deliveries WHERE supplier_id=? AND note_no=?').get(supplierId, noteNo) ?? null;
+    },
+    findSameDelivery(supplierId, day, amount) {
+      return q('SELECT * FROM deliveries WHERE supplier_id=? AND delivered_on=? AND amount=?').all(supplierId, day, amount);
+    },
+    insertDelivery(row) {
+      return Number(q(`INSERT INTO deliveries (supplier_id,material_id,qty,unit,amount,note_no,delivered_on,duplicate_ok,created_by,created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)`)
+        .run(row.supplier_id, row.material_id, row.qty, row.unit, row.amount, row.note_no, row.delivered_on,
+          row.duplicate_ok, row.created_by, now()).lastInsertRowid);
+    },
+    deliveriesOn(day) {
+      return q(`SELECT d.*, s.name AS supplier, m.name AS material FROM deliveries d
+                JOIN suppliers s ON s.id=d.supplier_id JOIN materials m ON m.id=d.material_id
+                WHERE d.delivered_on=? ORDER BY d.id`).all(day);
+    },
+
+    // Supplier payments
+    findSamePayment(supplierId, day, amount) {
+      return q('SELECT * FROM supplier_payments WHERE supplier_id=? AND paid_on=? AND amount=?').all(supplierId, day, amount);
+    },
+    insertSupplierPayment(row) {
+      return Number(q(`INSERT INTO supplier_payments (supplier_id,amount,note,paid_on,duplicate_ok,created_by,created_at)
+                       VALUES (?,?,?,?,?,?,?)`)
+        .run(row.supplier_id, row.amount, row.note, row.paid_on, row.duplicate_ok, row.created_by, now()).lastInsertRowid);
+    },
+    paymentsOn(day) {
+      return q(`SELECT p.*, s.name AS supplier FROM supplier_payments p JOIN suppliers s ON s.id=p.supplier_id
+                WHERE p.paid_on=? ORDER BY p.id`).all(day);
+    },
+
+    // Balances: owed = received - paid, per supplier. Materials are grouped under their main item.
+    supplierBalances() {
+      return q(`SELECT s.id, s.name,
+                  (SELECT COALESCE(SUM(amount),0) FROM deliveries d WHERE d.supplier_id=s.id) AS received,
+                  (SELECT COALESCE(SUM(amount),0) FROM supplier_payments p WHERE p.supplier_id=s.id) AS paid
+                FROM suppliers s ORDER BY s.name`).all();
+    },
+    materialTotals() {
+      return q(`SELECT r.id, r.name, MAX(d.unit) AS unit, SUM(d.qty) AS qty, SUM(d.amount) AS amount, COUNT(d.id) AS n
+                FROM deliveries d
+                JOIN materials m ON m.id=d.material_id
+                JOIN materials r ON r.id=COALESCE(m.analog_of_id, m.id)
+                GROUP BY r.id ORDER BY r.name`).all();
+    },
+    dayClose(day) {
+      return q('SELECT * FROM day_closes WHERE day=?').get(day) ?? null;
+    },
+    closeDay(day, by) {
+      q('INSERT INTO day_closes (day,closed_by,closed_at) VALUES (?,?,?)').run(day, by, now());
+    },
+
+    audit(actor, action, detail = '') {
+      q('INSERT INTO audit (at,actor,action,detail) VALUES (?,?,?,?)').run(now(), actor ?? null, action, detail);
+    },
+    close() {
+      db.close();
+    },
+  };
+}
+// ---- src/telegram.js ----
+// Minimal Telegram Bot API client (no dependencies).
+function createTelegram(token, fetchImpl = fetch) {
+  const base = `https://api.telegram.org/bot${token}`;
+
+  async function call(method, body = {}) {
+    const res = await fetchImpl(`${base}/${method}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(`Telegram ${method}: ${data.description}`);
+    return data.result;
+  }
+
+  return {
+    call,
+    getUpdates: (offset, timeout = 30) =>
+      call('getUpdates', { offset, timeout, allowed_updates: ['message', 'callback_query'] }),
+    sendMessage: (chat_id, text, extra = {}) => call('sendMessage', { chat_id, text, ...extra }),
+    sendPhoto: (chat_id, photo, caption, extra = {}) =>
+      call('sendPhoto', { chat_id, photo, caption, ...extra }),
+    answerCallbackQuery: (callback_query_id, text = '', show_alert = false) =>
+      call('answerCallbackQuery', { callback_query_id, text, show_alert }),
+  };
+}
+// ---- src/moysklad.js ----
+// MoySklad JSON API client (remap 1.2). Money is sent in minor units (x100).
+// Endpoint and field names follow the public API; verify against a test account before go-live.
+function createMoySklad(cfg, fetchImpl = fetch) {
+  const configured = Boolean(cfg.token);
+  const cache = new Map();
+
+  async function call(method, pathAndQuery, body) {
+    const res = await fetchImpl(cfg.baseUrl + pathAndQuery, {
+      method,
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json;charset=utf-8',
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { /* non-JSON error page */ }
+    if (!res.ok) {
+      const msg = data?.errors?.[0]?.error ?? text.slice(0, 200);
+      throw new Error(`MoySklad ${res.status}: ${msg}`);
+    }
+    return data;
+  }
+
+  async function findByName(entity, name) {
+    const key = `${entity}:${name}`;
+    if (cache.has(key)) return cache.get(key);
+    const data = await call('GET', `/entity/${entity}?filter=${encodeURIComponent(`name=${name}`)}&limit=1`);
+    const row = data?.rows?.[0] ?? null;
+    if (row) cache.set(key, row);
+    return row;
+  }
+
+  async function counterparty(name) {
+    const found = await findByName('counterparty', name);
+    if (found) return found;
+    const created = await call('POST', '/entity/counterparty', { name });
+    cache.set(`counterparty:${name}`, created);
+    return created;
+  }
+
+  async function organization() {
+    if (cfg.organizationName) {
+      const org = await findByName('organization', cfg.organizationName);
+      if (!org) throw new Error(`MoySklad organization not found: ${cfg.organizationName}`);
+      return org;
+    }
+    const data = await call('GET', '/entity/organization?limit=1');
+    if (!data?.rows?.[0]) throw new Error('No organization in MoySklad');
+    return data.rows[0];
+  }
+
+  // Format MoySklad expects: "YYYY-MM-DD HH:MM:SS" in the account's time zone.
+  function momentNow() {
+    return new Intl.DateTimeFormat('sv-SE', {
+      timeZone: cfg.timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+    }).format(new Date());
+  }
+
+  return {
+    configured,
+
+    // Creates a payment document in MoySklad and returns its id.
+    async createPayment({ amount, contractor, description }) {
+      const org = await organization();
+      const cp = await counterparty(contractor);
+      const body = {
+        organization: { meta: org.meta },
+        agent: { meta: cp.meta },
+        sum: amount * 100,
+        description,
+        moment: momentNow(),
+        applicable: cfg.applicable,
+      };
+      if (cfg.expenseItemName) {
+        const item = await findByName('expenseitem', cfg.expenseItemName);
+        if (!item) throw new Error(`MoySklad expense item not found: ${cfg.expenseItemName}`);
+        body.expenseItem = { meta: item.meta };
+      }
+      const doc = await call('POST', `/entity/${cfg.docType}`, body);
+      return doc.id;
+    },
+  };
+}
+// ---- src/bot.js ----
+
+const HELP = (currency) => `Нажмите кнопку ниже. Текстовые команды тоже работают:
+/contract add КОД | Название | Подрядчик | Сумма  (админ)
+/budget КОД Сумма  (админ, задаёт бюджет договора)
+/contracts  все договоры: оплачено и остаток
+/status КОД  один договор и последние платежи
+/act КОД Сумма Описание  (прораб)
+/expense КОД Сумма Описание  (админ, бухгалтер)
+/dashboard  сводка за сегодня
+/report  итоги по компании
+/sync  повторить отправку платежей в МойСклад (админ)
+Суммы в целых ${currency}.`;
+
+function adminIds(cfg) {
+  return [...cfg.roles].filter(([, role]) => role === 'admin').map(([id]) => id);
+}
+
+// Pushes one payment to MoySklad. Never throws: failures are stored for retry.
+async function syncPayment(deps, paymentId) {
+  const p = deps.db.getPayment(paymentId);
+  if (!p) return 'missing';
+  if (!deps.ms.configured) return 'pending'; // queued until MS_TOKEN is set
+  try {
+    const msId = await deps.ms.createPayment({
+      amount: p.amount,
+      contractor: p.contractor,
+      description: `[${p.code}] ${p.note} (payment #${p.id})`,
+    });
+    deps.db.setPaymentSync(paymentId, { ms_status: 'synced', ms_id: String(msId) });
+    return 'synced';
+  } catch (e) {
+    deps.db.setPaymentSync(paymentId, { ms_status: 'failed', ms_error: String(e.message).slice(0, 500) });
+    console.error(`MoySklad sync failed for payment ${paymentId}:`, e.message);
+    return 'failed';
+  }
+}
+
+async function syncPending(deps) {
+  if (!deps.ms.configured) return 0;
+  let synced = 0;
+  for (const { id } of deps.db.unsynced()) {
+    if ((await syncPayment(deps, id)) === 'synced') synced++;
+  }
+  return synced;
+}
+
+// UTC offset of a time zone at a given instant, in milliseconds.
+function tzOffsetMs(date, tz) {
+  const v = {};
+  for (const p of new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(date)) v[p.type] = p.value;
+  const asUtc = Date.UTC(+v.year, +v.month - 1, +v.day, +v.hour, +v.minute, +v.second);
+  return asUtc - (date.getTime() - date.getMilliseconds());
+}
+
+// UTC instant of local midnight for the local date of `date` in `tz`.
+function startOfLocalDay(date, tz) {
+  const [y, m, d] = new Intl.DateTimeFormat('sv-SE', { timeZone: tz }).format(date).split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d) - tzOffsetMs(date, tz));
+}
+
+function dayCloseLine(deps, dayKey) {
+  return deps.db.dayClose(dayKey)
+    ? `День ${dayKey}: закрыт бухгалтером`
+    : `❗ День ${dayKey}: НЕ ЗАКРЫТ (нужна сверка бухгалтера)`;
+}
+
+function supplierLines(deps) {
+  const rows = deps.db.supplierBalances();
+  if (!rows.length) return [];
+  const cur = deps.cfg.currency;
+  return ['Поставщики (долг):',
+    ...rows.map((s) => `  ${s.name}: получено ${money(s.received, cur)}, оплачено ${money(s.paid, cur)}, долг ${money(s.received - s.paid, cur)}`),
+    ''];
+}
+
+function buildDashboard(deps, now = new Date()) {
+  const { cfg, db } = deps;
+  const localDate = new Intl.DateTimeFormat('sv-SE', { timeZone: cfg.timeZone }).format(now);
+  const d = db.dashboard(startOfLocalDay(now, cfg.timeZone).toISOString());
+  const contracts = db.listContracts();
+  const lines = [
+    `Сводка ${localDate} (${cfg.timeZone})`,
+    '',
+    `Акты за сегодня: отправлено ${d.actsSubmittedToday}, утверждено ${d.actsApprovedToday}, отклонено ${d.actsRejectedToday}`,
+    `Ждут утверждения: ${d.pendingActs}`,
+    `Оплачено сегодня: ${money(d.paidToday, cfg.currency)} (платежей: ${d.paymentsToday})`,
+    `Ошибки МойСклад: ${d.failedSync}`,
+    dayCloseLine(deps, localDate),
+    '',
+    ...supplierLines(deps),
+    'Договоры:',
+  ];
+  if (!contracts.length) lines.push('  пока нет');
+  for (const c of contracts) {
+    const balance = c.total - c.paid;
+    lines.push(`${c.code} ${c.name}`);
+    lines.push(`  ${progressBar(c.paid, c.total)} оплачено ${money(c.paid, cfg.currency)} из ${money(c.total, cfg.currency)}`);
+    lines.push(`  остаток ${money(balance, cfg.currency)}`);
+  }
+  return lines.join('\n');
+}
+
+// Posts the dashboard to all admins once per local day at DASHBOARD_HOUR.
+async function postDailyDashboard(deps, nowDate = new Date()) {
+  const { cfg } = deps;
+  const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: cfg.timeZone, hour: '2-digit', hour12: false }).format(nowDate));
+  const dayKey = new Intl.DateTimeFormat('sv-SE', { timeZone: cfg.timeZone }).format(nowDate);
+  if (hour !== cfg.dashboardHour || deps.lastDashboardDay === dayKey) return false;
+  deps.lastDashboardDay = dayKey;
+  const reports = deps.db.reportsSince(startOfLocalDay(nowDate, cfg.timeZone).toISOString());
+  const repLines = reports.length
+    ? ['', 'Отчёты за день:', ...reports.map((r) => `#${r.id} ${r.contract_code}, людей ${r.workers}: ${r.text}`)]
+    : ['', 'Отчётов за день нет.'];
+  const texts = [[buildDashboard(deps, nowDate), ...repLines].join('\n')];
+  const weekday = new Intl.DateTimeFormat('en-US', { timeZone: cfg.timeZone, weekday: 'short' }).format(nowDate);
+  if (weekday === cfg.weeklyDay) texts.push(buildWeekly(deps, nowDate));
+  for (const id of adminIds(cfg)) {
+    for (const text of texts) {
+      await deps.tg.sendMessage(id, text).catch((e) => console.error('dashboard send failed', id, e.message));
+    }
+  }
+  return true;
+}
+
+async function notifyAdminsOfAct(deps, act, contract) {
+  const cur = deps.cfg.currency;
+  const caption = `Акт #${act.id} по ${contract.code} (${contract.name})\n` +
+    `Сумма: ${money(act.amount, cur)}\nРабота: ${act.description}\n` +
+    `Остаток после утверждения: ${money(contract.total - deps.db.spent(contract.id) - act.amount, cur)}`;
+  const extra = {
+    reply_markup: {
+      inline_keyboard: [[
+        { text: 'Утвердить', callback_data: `act:approve:${act.id}` },
+        { text: 'Отклонить', callback_data: `act:reject:${act.id}` },
+      ]],
+    },
+  };
+  for (const id of adminIds(deps.cfg)) {
+    const p = act.photo_file_id
+      ? deps.tg.sendPhoto(id, act.photo_file_id, caption, extra)
+      : deps.tg.sendMessage(id, caption, extra);
+    await p.catch((e) => console.error('notify admin failed', id, e.message));
+  }
+}
+
+// Foreman's daily report: saved, then sent to all admins at once.
+async function saveReport(deps, msg, role, f) {
+  const chat = msg.chat.id;
+  if (!can(role, 'act.submit')) return deps.tg.sendMessage(chat, 'Нет доступа.');
+  let name = 'Весь объект';
+  if (f.code !== 'ALL') {
+    const c = deps.db.getContract(f.code);
+    if (!c) return deps.tg.sendMessage(chat, `Договор ${f.code} не найден.`);
+    name = c.name;
+  }
+  const id = deps.db.createReport({ contract_code: f.code, workers: f.workers, text: f.text, submitted_by: msg.from.id });
+  deps.db.audit(msg.from.id, 'report.submit', `#${id} ${f.code} ${f.workers}`);
+  const caption = `Отчёт за день #${id}\nОбъект: ${f.code} (${name})\nЛюдей на объекте: ${f.workers}\nСделано: ${f.text}`;
+  for (const aid of adminIds(deps.cfg)) {
+    await deps.tg.sendMessage(aid, caption).catch((e) => console.error('report notify failed', aid, e.message));
+  }
+  return deps.tg.sendMessage(chat, `Отчёт #${id} отправлен администратору.`);
+}
+
+// Weekly summary: last 7 local days, from the same numbers as the dashboard.
+function buildWeekly(deps, now = new Date()) {
+  const { cfg, db } = deps;
+  const dayStart = startOfLocalDay(now, cfg.timeZone);
+  const since = new Date(dayStart.getTime() - 6 * 86_400_000);
+  const d = db.dashboard(since.toISOString());
+  const reports = db.reportsSince(since.toISOString());
+  const contracts = db.listContracts();
+  const endKey = new Intl.DateTimeFormat('sv-SE', { timeZone: cfg.timeZone }).format(now);
+  const lines = [
+    `Итоги за неделю (по ${endKey})`,
+    '',
+    `Акты: отправлено ${d.actsSubmittedToday}, утверждено ${d.actsApprovedToday}, отклонено ${d.actsRejectedToday}`,
+    `Ждут утверждения: ${d.pendingActs}`,
+    `Оплачено за неделю: ${money(d.paidToday, cfg.currency)} (платежей: ${d.paymentsToday})`,
+    `Отчётов за день от прораба: ${reports.length}`,
+    `Ошибки МойСклад: ${d.failedSync}`,
+    '',
+    'Договоры:',
+  ];
+  if (!contracts.length) lines.push('  пока нет');
+  for (const c of contracts) {
+    lines.push(`${c.code} ${c.name}`);
+    lines.push(`  ${progressBar(c.paid, c.total)} оплачено ${money(c.paid, cfg.currency)} из ${money(c.total, cfg.currency)}`);
+    lines.push(`  остаток ${money(c.total - c.paid, cfg.currency)}`);
+  }
+  return lines.join('\n');
+}
+
+// Receipt number for a supplier payment: R-0001, R-0002, ... (the supplier signs it).
+const receiptNo = (id) => `R-${String(id).padStart(4, '0')}`;
+const localDayKey = (date, tz) => new Intl.DateTimeFormat('sv-SE', { timeZone: tz }).format(date);
+
+// Delivery from a supplier. Every check runs before anything is written.
+// A possible duplicate is refused until the form is sent again with confirm = true.
+async function saveDelivery(deps, msg, role, f) {
+  const chat = msg.chat.id;
+  const reply = (text) => deps.tg.sendMessage(chat, text);
+  const { db, cfg } = deps;
+  const cur = cfg.currency;
+  if (!can(role, 'delivery.add')) return reply('Нет доступа.');
+  if (db.dayClose(f.date)) return reply(`День ${f.date} уже закрыт. Запись в закрытый день не принимается. Обратитесь к бухгалтеру.`);
+
+  const sup = db.findSupplier(f.supplier);
+  if (sup) {
+    const dup = db.findDeliveryNote(sup.id, f.note_no);
+    if (dup) return reply(`Накладная ${f.note_no} от ${sup.name} уже внесена (поставка #${dup.id}). Повторно записать нельзя.`);
+  }
+
+  // Analog: the delivered item is recorded as the main item, so it stays one line in the balance.
+  let rootId = null;
+  if (f.analog) {
+    const main = db.findMaterial(f.analog);
+    if (!main) return reply(`Основной материал «${f.analog}» не найден в списке. Введите его точное название или очистите поле аналога.`);
+    rootId = main.analog_of_id ?? main.id;
+  }
+  const mat = db.findMaterial(f.material);
+  if (mat && rootId !== null && mat.id !== rootId && db.aliasCount(mat.id) > 0) {
+    return reply(`«${mat.name}» уже основной материал для других аналогов, его нельзя сделать аналогом.`);
+  }
+
+  const similar = sup ? db.findSameDelivery(sup.id, f.date, f.amount) : [];
+  if (similar.length && !f.confirm) {
+    const s = similar[0];
+    return reply(`Похожая поставка уже есть: #${s.id}, ${money(s.amount, cur)}, ${s.delivered_on}, накладная ${s.note_no}.\n` +
+      'Если это другая поставка, откройте форму снова и отметьте «Это отдельная поставка».');
+  }
+
+  const supplierId = sup ? sup.id : db.insertSupplier(f.supplier);
+  let materialId;
+  if (mat) {
+    materialId = mat.id;
+    if (rootId !== null && rootId !== mat.id && mat.analog_of_id !== rootId) db.setMaterialAnalog(mat.id, rootId);
+  } else {
+    materialId = db.insertMaterial(f.material, rootId);
+  }
+  const id = db.insertDelivery({
+    supplier_id: supplierId, material_id: materialId, qty: f.qty, unit: f.unit, amount: f.amount,
+    note_no: f.note_no, delivered_on: f.date, duplicate_ok: similar.length ? 1 : 0, created_by: msg.from.id,
+  });
+  db.audit(msg.from.id, 'delivery.add', `#${id} ${f.supplier} ${f.note_no} ${f.amount}`);
+  const bal = db.supplierBalances().find((s) => s.id === supplierId);
+  return reply(`Поставка #${id} записана.\n${f.supplier}, накладная ${f.note_no}\n` +
+    `${f.material}: ${f.qty} ${f.unit} на ${money(f.amount, cur)}\n` +
+    `Долг поставщику: ${money(bal.received - bal.paid, cur)}`);
+}
+
+// Payment to a supplier. Gets a receipt number. Warns if it is over the debt or a possible duplicate.
+async function savePayment(deps, msg, role, f) {
+  const chat = msg.chat.id;
+  const reply = (text) => deps.tg.sendMessage(chat, text);
+  const { db, cfg } = deps;
+  const cur = cfg.currency;
+  if (!can(role, 'payment.add')) return reply('Нет доступа.');
+  if (db.dayClose(f.date)) return reply(`День ${f.date} уже закрыт. Запись в закрытый день не принимается. Обратитесь к бухгалтеру.`);
+
+  const sup = db.findSupplier(f.supplier);
+  if (!sup) return reply(`Поставщик «${f.supplier}» не найден. Сначала запишите поставку от него.`);
+  const bal = db.supplierBalances().find((s) => s.id === sup.id);
+  const owed = bal.received - bal.paid;
+
+  const warnings = [];
+  if (f.amount > owed) {
+    warnings.push(`Оплата больше долга: долг ${money(owed, cur)}. Если это аванс, отметьте «Это отдельная запись».`);
+  }
+  const similar = db.findSamePayment(sup.id, f.date, f.amount);
+  if (similar.length) {
+    const s = similar[0];
+    warnings.push(`Похожая оплата уже есть: ${receiptNo(s.id)}, ${money(s.amount, cur)}, ${s.paid_on}.`);
+  }
+  if (warnings.length && !f.confirm) {
+    return reply(`${warnings.join('\n')}\nЕсли запись верна, откройте форму снова и отметьте «Это отдельная запись».`);
+  }
+
+  const id = db.insertSupplierPayment({
+    supplier_id: sup.id, amount: f.amount, note: f.note, paid_on: f.date,
+    duplicate_ok: warnings.length ? 1 : 0, created_by: msg.from.id,
+  });
+  db.audit(msg.from.id, 'payment.add', `${receiptNo(id)} ${sup.name} ${f.amount}`);
+  return reply(`Оплата ${receiptNo(id)} записана: ${money(f.amount, cur)} → ${sup.name}.\n` +
+    `Квитанцию подпишет поставщик. Долг после оплаты: ${money(owed - f.amount, cur)}.`);
+}
+
+// Balances per supplier (received, paid, owed) and per material (main item with its substitutes).
+function buildBalances(deps) {
+  const { db, cfg } = deps;
+  const cur = cfg.currency;
+  const sup = db.supplierBalances();
+  const mats = db.materialTotals();
+  const lines = ['Поставщики: получено / оплачено / долг'];
+  if (!sup.length) lines.push('  пока нет');
+  for (const s of sup) lines.push(`${s.name}: ${money(s.received, cur)} / ${money(s.paid, cur)} / долг ${money(s.received - s.paid, cur)}`);
+  lines.push('', 'Материалы (поставлено):');
+  if (!mats.length) lines.push('  пока нет');
+  for (const m of mats) lines.push(`${m.name}: ${m.qty} ${m.unit} · ${money(m.amount, cur)} · поставок ${m.n}`);
+  return lines.join('\n');
+}
+
+// Accountant's check of one day: every delivery with its note number, every payment with its receipt.
+// Entries marked ❗ were saved after a duplicate warning and need a look.
+function buildDailyClose(deps, dayKey) {
+  const { db, cfg } = deps;
+  const cur = cfg.currency;
+  const dels = db.deliveriesOn(dayKey);
+  const pays = db.paymentsOn(dayKey);
+  const closed = db.dayClose(dayKey);
+  const flagged = [...dels, ...pays].filter((x) => x.duplicate_ok).length;
+  const lines = [`Сверка за ${dayKey}`, '', `Поставки: ${dels.length}`];
+  if (!dels.length) lines.push('  нет');
+  for (const d of dels) {
+    lines.push(`${d.duplicate_ok ? '❗' : '✓'} ${d.supplier}: ${d.material} ${d.qty} ${d.unit}, ${money(d.amount, cur)}, накладная ${d.note_no}`);
+  }
+  lines.push('', `Оплаты поставщикам: ${pays.length}`);
+  if (!pays.length) lines.push('  нет');
+  for (const p of pays) {
+    lines.push(`${p.duplicate_ok ? '❗' : '✓'} ${receiptNo(p.id)} ${p.supplier}: ${money(p.amount, cur)}${p.note ? ` (${p.note})` : ''}`);
+  }
+  lines.push('');
+  if (closed) lines.push('✓ День закрыт.');
+  else if (flagged) lines.push(`❗ Не закрыт. Отмеченных записей: ${flagged}. Проверьте их.`);
+  else lines.push('❗ Не закрыт. Если всё сверено с бумагами, нажмите «Закрыть день».');
+  return lines.join('\n');
+}
+
+// Button menu for the team. Nobody needs to type commands.
+// The Mini App URL carries the contract list and the form type, so the form
+// shows contracts as buttons instead of asking for codes.
+function menuKeyboard(role, deps, contracts) {
+  const rows = [];
+  const base = deps.cfg.appUrl;
+  const contractParam = contracts.map((c) => `${c.code}|${c.name}`).join(';').slice(0, 1500);
+  const reportParam = ['ALL|Весь объект', ...contracts.map((c) => `${c.code}|${c.name}`)].join(';').slice(0, 1500);
+  const listParam = (names) => names.join(';').slice(0, 1500);
+  const appBtn = (label, kind, extra = {}) => ({
+    text: label,
+    web_app: { url: `${base}?${new URLSearchParams({ kind, ...extra }).toString()}` },
+  });
+  if (base && can(role, 'act.submit')) rows.push([appBtn('Новый акт', 'act', { c: contractParam })]);
+  if (base && can(role, 'act.submit')) rows.push([appBtn('Отчёт за день', 'report', { c: reportParam })]);
+  if (base && can(role, 'delivery.add')) {
+    rows.push([appBtn('Поставка материалов', 'delivery', {
+      s: listParam(deps.db.listSupplierNames()), m: listParam(deps.db.listMaterialNames()),
+    })]);
+  }
+  if (base && can(role, 'expense.add')) rows.push([appBtn('Новый расход', 'expense', { c: contractParam })]);
+  if (base && can(role, 'payment.add')) {
+    rows.push([appBtn('Оплата поставщику', 'payment', { s: listParam(deps.db.listSupplierNames()) })]);
+  }
+  if (can(role, 'view')) {
+    rows.push([{ text: 'Сводка', callback_data: 'menu:dashboard' }, { text: 'Договоры', callback_data: 'menu:contracts' }]);
+  }
+  if (can(role, 'close.day')) {
+    rows.push([{ text: 'Поставщики', callback_data: 'menu:balances' }, { text: 'Сверка дня', callback_data: 'menu:close' }]);
+  }
+  return rows;
+}
+
+async function sendMenu(chatId, role, deps, intro = 'Что вы хотите сделать?') {
+  const rows = menuKeyboard(role, deps, deps.db.listContracts());
+  if (!rows.length) return deps.tg.sendMessage(chatId, 'Для вашей роли пока нет доступных действий. Обратитесь к владельцу.');
+  return deps.tg.sendMessage(chatId, intro, { reply_markup: { inline_keyboard: rows } });
+}
+
+async function handleUpdate(update, deps) {
+  if (update.callback_query) return handleCallback(update.callback_query, deps);
+
+  let msg = update.message;
+  if (!msg?.from) return;
+  const chatId = msg.chat.id;
+  const reply = (text, extra) => deps.tg.sendMessage(chatId, text, extra);
+
+  const role = deps.cfg.roles.get(msg.from.id);
+  if (!role) {
+    return reply(`Доступ закрыт. Ваш Telegram ID: ${msg.from.id}. Попросите владельца добавить его в ROLE_IDS.`);
+  }
+
+  // Mini App form submitted via Telegram.WebApp.sendData(). Turn it into the
+  // same /act or /expense command, so the rules and messages stay in one place.
+  if (msg.web_app_data) {
+    const f = parseWebAppData(msg.web_app_data.data, localDayKey(new Date(), deps.cfg.timeZone));
+    if (!f) return reply('Данные формы не прошли проверку. Проверьте поля и заполните форму заново.');
+    if (f.kind === 'report') return saveReport(deps, msg, role, f);
+    if (f.kind === 'delivery') return saveDelivery(deps, msg, role, f);
+    if (f.kind === 'payment') return savePayment(deps, msg, role, f);
+    msg = { ...msg, web_app_data: undefined, text: `/${f.kind} ${f.code} ${f.amount} ${f.text}`, caption: undefined };
+    return handleUpdate({ message: msg }, deps);
+  }
+
+  const text = (msg.text ?? msg.caption ?? '').trim();
+  const m = text.match(/^\/(\w+)(?:@\w+)?\s*([\s\S]*)$/);
+  if (!m) return sendMenu(chatId, role, deps); // любое обычное сообщение показывает кнопки
+  const cmd = m[1].toLowerCase();
+  const args = m[2].trim();
+  const { db, cfg } = deps;
+  const cur = cfg.currency;
+
+  switch (cmd) {
+    case 'start':
+    case 'menu':
+      return sendMenu(chatId, role, deps);
+
+    case 'help':
+      return reply(HELP(cur));
+
+    case 'contract': {
+      if (!args.toLowerCase().startsWith('add ')) return reply('Формат: /contract add КОД | Название | Подрядчик | Сумма');
+      if (!can(role, 'contract.create')) return reply('Договоры создаёт только администратор.');
+      const p = parseContractArgs(args.slice(4));
+      if (!p) return reply('Формат: /contract add КОД | Название | Подрядчик | Сумма\nПример: /contract add K1 | Каркас шоурума | ООО Али | 500000000');
+      if (db.getContract(p.code)) return reply(`Договор ${p.code} уже существует.`);
+      const id = db.createContract(p);
+      db.audit(msg.from.id, 'contract.create', `${p.code} ${p.total}`);
+      return reply(`Договор ${p.code} создан (#${id}). Бюджет ${money(p.total, cur)}.`);
+    }
+
+    case 'budget': {
+      if (!can(role, 'budget.set')) return reply('Бюджет меняет только администратор.');
+      const parts = args.split(/\s+/);
+      const code = (parts[0] || '').toUpperCase();
+      const total = Number(parts[1]);
+      if (!code || !Number.isSafeInteger(total) || total <= 0) return reply('Формат: /budget КОД Сумма');
+      if (!db.setTotal(code, total)) return reply(`Договор ${code} не найден.`);
+      db.audit(msg.from.id, 'budget.set', `${code} ${total}`);
+      return reply(`Бюджет ${code} установлен: ${money(total, cur)}.`);
+    }
+
+    case 'contracts': {
+      if (!can(role, 'view')) return reply('Нет доступа.');
+      const rows = db.listContracts();
+      if (!rows.length) return reply('Договоров пока нет. Администратор: /contract add ...');
+      return reply(rows.map((c) =>
+        `${c.code} ${c.name}\n  ${money(c.paid, cur)} из ${money(c.total, cur)} · остаток ${money(c.total - c.paid, cur)}`,
+      ).join('\n'));
+    }
+
+    case 'status': {
+      const code = args.split(/\s+/)[0]?.toUpperCase();
+      const c = code && db.getContract(code);
+      if (!c) return reply('Формат: /status КОД');
+      const paid = db.spent(c.id);
+      const recent = db.recentPayments(c.id, 5).map((p) =>
+        `  #${p.id} ${money(p.amount, cur)} ${p.note} [МойСклад: ${p.ms_status}]`).join('\n') || '  нет';
+      return reply(`${c.code} ${c.name}\nПодрядчик: ${c.contractor}\n${progressBar(paid, c.total)}\n` +
+        `Всего ${money(c.total, cur)} · оплачено ${money(paid, cur)} · остаток ${money(c.total - paid, cur)}\n` +
+        `Последние платежи:\n${recent}`);
+    }
+
+    case 'act': {
+      if (!can(role, 'act.submit')) return reply('Нет доступа.');
+      const p = parseEntryArgs(args);
+      if (!p) return reply('Формат: /act КОД Сумма Описание\nМожно добавить фото с этой подписью.');
+      const c = db.getContract(p.code);
+      if (!c) return reply(`Договор ${p.code} не найден.`);
+      const photo = msg.photo?.at(-1)?.file_id ?? null;
+      const id = db.createAct({
+        contract_id: c.id, description: p.text, amount: p.amount, photo_file_id: photo, submitted_by: msg.from.id,
+      });
+      db.audit(msg.from.id, 'act.submit', `#${id} ${c.code} ${p.amount}`);
+      const act = db.getAct(id);
+      await notifyAdminsOfAct(deps, act, c);
+      const budget = checkBudget(c.total, db.spent(c.id), p.amount);
+      const warn = budget.ok ? '' : `\nВнимание: сумма больше остатка бюджета. Сначала администратор должен повысить бюджет.`;
+      return reply(`Акт #${id} по ${c.code} отправлен администратору на утверждение.${warn}`);
+    }
+
+    case 'expense': {
+      if (!can(role, 'expense.add')) return reply('Нет доступа.');
+      const p = parseEntryArgs(args);
+      if (!p) return reply('Формат: /expense КОД Сумма Описание');
+      const c = db.getContract(p.code);
+      if (!c) return reply(`Договор ${p.code} не найден.`);
+      const budget = checkBudget(c.total, db.spent(c.id), p.amount);
+      if (!budget.ok) {
+        return reply(`Отказано: превышен бюджет. Остаток ${money(budget.remaining, cur)}. Администратор может повысить его командой /budget.`);
+      }
+      const payId = db.createPayment({
+        contract_id: c.id, kind: 'expense', amount: p.amount, note: p.text, created_by: msg.from.id,
+      });
+      db.audit(msg.from.id, 'expense.add', `#${payId} ${c.code} ${p.amount}`);
+      const status = await syncPayment(deps, payId);
+      return reply(`Расход #${payId} записан: ${money(p.amount, cur)} по ${c.code}. МойСклад: ${status}.`);
+    }
+
+    case 'dashboard':
+      if (!can(role, 'view')) return reply('Нет доступа.');
+      return reply(buildDashboard(deps));
+
+    case 'report': {
+      if (!can(role, 'view')) return reply('Нет доступа.');
+      const rows = db.listContracts();
+      const total = rows.reduce((s, c) => s + c.total, 0);
+      const paid = rows.reduce((s, c) => s + c.paid, 0);
+      return reply(`Итог по компании\nДоговоры: ${rows.length}\nБюджет: ${money(total, cur)}\n` +
+        `Оплачено: ${money(paid, cur)}\nОстаток: ${money(total - paid, cur)}\n` +
+        `Актов на утверждении: ${db.pendingActs().length}\nОшибки МойСклад: ${db.failedSyncCount()}`);
+    }
+
+    case 'sync': {
+      if (!can(role, 'sync.retry')) return reply('Повторять отправку может только администратор.');
+      if (!deps.ms.configured) return reply('МойСклад не настроен (MS_TOKEN пуст). Платежи остаются в очереди.');
+      const n = await syncPending(deps);
+      return reply(`Отправлено платежей в МойСклад: ${n}.`);
+    }
+
+    default:
+      return sendMenu(chatId, role, deps);
+  }
+}
+
+async function handleCallback(cb, deps) {
+  const answer = (text, alert = false) => deps.tg.answerCallbackQuery(cb.id, text, alert);
+  const role = deps.cfg.roles.get(cb.from.id);
+  const [kind, action, idStr] = (cb.data || '').split(':');
+  if (kind === 'menu') {
+    if (!can(role, 'view')) return answer('Нет доступа.', true);
+    await answer('');
+    const chatId = cb.message.chat.id;
+    if (action === 'dashboard') return deps.tg.sendMessage(chatId, buildDashboard(deps));
+    if (action === 'contracts') {
+      const rows = deps.db.listContracts();
+      if (!rows.length) return deps.tg.sendMessage(chatId, 'Договоров пока нет. Их добавляет администратор.');
+      return deps.tg.sendMessage(chatId, rows.map((c) =>
+        `${c.code} ${c.name}\n  ${money(c.paid, deps.cfg.currency)} из ${money(c.total, deps.cfg.currency)} · остаток ${money(c.total - c.paid, deps.cfg.currency)}`,
+      ).join('\n'));
+    }
+    if (action === 'balances') return deps.tg.sendMessage(chatId, buildBalances(deps));
+    if (action === 'close') {
+      if (!can(role, 'close.day')) return answer('Сверку делает бухгалтер или администратор.', true);
+      const day = localDayKey(new Date(), deps.cfg.timeZone);
+      const extra = deps.db.dayClose(day) ? {}
+        : { reply_markup: { inline_keyboard: [[{ text: 'Закрыть день', callback_data: 'close:confirm' }]] } };
+      return deps.tg.sendMessage(chatId, buildDailyClose(deps, day), extra);
+    }
+    return;
+  }
+  if (kind === 'close') {
+    if (action !== 'confirm') return answer('Неизвестное действие');
+    if (!can(role, 'close.day')) return answer('Закрывать день может бухгалтер или администратор.', true);
+    const day = localDayKey(new Date(), deps.cfg.timeZone);
+    if (deps.db.dayClose(day)) return answer('День уже закрыт.', true);
+    deps.db.closeDay(day, cb.from.id);
+    deps.db.audit(cb.from.id, 'day.close', day);
+    await answer('День закрыт');
+    return deps.tg.sendMessage(cb.message.chat.id, `День ${day} закрыт.`);
+  }
+  if (kind !== 'act') return answer('Неизвестное действие');
+  if (!can(role, 'act.approve')) return answer('Утверждать акты может только администратор.', true);
+
+  const actId = Number(idStr);
+  const act = deps.db.getAct(actId);
+  if (!act || act.status !== 'pending') return answer('Уже решено или не найдено.', true);
+  const contract = deps.db.getContractById(act.contract_id);
+  const cur = deps.cfg.currency;
+
+  if (action === 'reject') {
+    deps.db.decideAct(actId, 'rejected', cb.from.id);
+    deps.db.audit(cb.from.id, 'act.reject', `#${actId}`);
+    await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contract.code} отклонён.`).catch(() => {});
+    return answer('Отклонено');
+  }
+
+  if (action === 'approve') {
+    const budget = checkBudget(contract.total, deps.db.spent(contract.id), act.amount);
+    if (!budget.ok) {
+      return answer(`Превышен бюджет. Остаток ${money(budget.remaining, cur)}. Администратор должен повысить бюджет (/budget ${contract.code} Сумма).`, true);
+    }
+    deps.db.decideAct(actId, 'approved', cb.from.id);
+    const payId = deps.db.createPayment({
+      contract_id: contract.id, act_id: actId, kind: 'act', amount: act.amount,
+      note: `Act #${actId}: ${act.description}`, created_by: cb.from.id,
+    });
+    deps.db.audit(cb.from.id, 'act.approve', `#${actId} payment #${payId}`);
+    const status = await syncPayment(deps, payId);
+    await deps.tg.sendMessage(act.submitted_by, `Акт #${actId} по ${contract.code} утверждён. МойСклад: ${status}.`).catch(() => {});
+    return answer(`Утверждено. МойСклад: ${status}`);
+  }
+  return answer('Неизвестное действие');
+}
+// ---- src/index.js ----
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function main() {
+  const cfg = loadConfig();
+  const deps = {
+    cfg,
+    db: openStore(cfg.dbPath),
+    tg: createTelegram(cfg.botToken),
+    ms: createMoySklad(cfg.ms),
+    lastDashboardDay: null,
+  };
+  console.log(`Bot started. MoySklad ${deps.ms.configured ? 'enabled' : 'disabled (queued only)'}.`);
+
+  // Retry failed MoySklad payments and post the daily dashboard every minute check.
+  setInterval(() => {
+    syncPending(deps).catch((e) => console.error('sync loop', e));
+    postDailyDashboard(deps).catch((e) => console.error('dashboard loop', e));
+  }, 60_000);
+
+  // A leftover webhook makes getUpdates fail silently, so clear it before polling.
+  await deps.tg.call('deleteWebhook', { drop_pending_updates: false }).catch((e) => console.error('deleteWebhook', e.message));
+  const me = await deps.tg.call('getMe').catch((e) => { console.error('getMe failed (check BOT_TOKEN):', e.message); return null; });
+  if (me) console.log(`Connected as @${me.username}. Send /help to this bot.`);
+
+  let offset = 0;
+  for (;;) {
+    try {
+      const updates = await deps.tg.getUpdates(offset, 30);
+      for (const u of updates) {
+        offset = u.update_id + 1;
+        console.log(`update ${u.update_id} from ${u.message?.from?.id ?? 'callback'}: ${u.message?.text ?? ''}`);
+        try {
+          await handleUpdate(u, deps);
+        } catch (e) {
+          console.error('update failed', u.update_id, e);
+        }
+      }
+    } catch (e) {
+      console.error('polling error', e.message);
+      await sleep(3000);
+    }
+  }
+}
+
+// Start only when run directly (node bot.mjs), so the tests can import the functions.
+const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  main().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
+
+export {
+  loadConfig, openStore, parseWebAppData, parseAmount, parseQty, buildDashboard, buildBalances, buildDailyClose,
+  saveDelivery, savePayment, handleUpdate, handleCallback, receiptNo, localDayKey, createMoySklad,
+};
