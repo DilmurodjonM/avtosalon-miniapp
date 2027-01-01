@@ -118,6 +118,18 @@
   <div class="total" id="lotTotal">—</div>
 </div>
 
+<div class="card" id="newSupBlock" hidden>
+  <div class="label">Янги етказиб берувчи (шартнома нархлари билан)</div>
+  <p class="empty">Администратор тасдиқлагач, қабул қилиш мумкин бўлади. Миқдор шартномада чекланмайди.</p>
+  <div class="label">Номи</div>
+  <input id="nsName" autocomplete="off" maxlength="200" placeholder="компания номи">
+  <div class="label">Телефон</div>
+  <input id="nsPhone" inputmode="tel" autocomplete="off" maxlength="30" placeholder="+998 __ ___ __ __">
+  <div class="label">Нархлар (бирлик нархи)</div>
+  <div id="nsItems"></div>
+  <button type="button" class="secondary" id="addNs">+ Позиция қўшиш</button>
+</div>
+
 <div class="card" id="noteBlock" hidden>
   <div class="label">Накладной рақами (қоғоздан; ёзилмаса қабул қилинмайди)</div>
   <input id="noteNo" autocomplete="off" placeholder="масалан, 0457">
@@ -179,6 +191,7 @@
   const UNITS = ['дона', 'кг', 'т', 'м³', 'м²', 'м', 'л', 'қоп', 'рулон'];
 
   let chosen = null;
+  let newSup = false;
   const $ = id => document.getElementById(id);
   const fmt = n => n.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
   const show = (id, on) => { $(id).hidden = !on; };
@@ -279,6 +292,7 @@
     const b = document.createElement('button');
     b.className = 'opt';
     b.type = 'button';
+    b.dataset.code = c.code;
     const strong = document.createElement('strong'); strong.textContent = c.code;
     const small = document.createElement('small'); small.textContent = c.name;
     b.append(strong, small);
@@ -286,6 +300,7 @@
       chosen = c.code;
       document.querySelectorAll('.opt').forEach(x => x.classList.toggle('on', x === b));
       if (lotGroup) lotGroup.reset();
+      setNewSup(false);
       check();
     };
     $('contracts').appendChild(b);
@@ -431,6 +446,50 @@
     lotGroup.add();
   }
 
+  // Receiving page: a supplier that has no contract yet. Its price list is sent to the admin first.
+  const nsItems = [];
+  function addNsRow() {
+    const wrap = document.createElement('div');
+    wrap.className = 'itemrow';
+    const name = document.createElement('input'); name.setAttribute('list', 'iList'); name.autocomplete = 'off'; name.maxLength = 80; name.placeholder = 'позиция номи';
+    const line = document.createElement('div'); line.className = 'line2';
+    const unit = document.createElement('select'); UNITS.forEach(u => unit.appendChild(new Option(u, u)));
+    const price = document.createElement('input'); price.inputMode = 'numeric'; price.autocomplete = 'off'; price.placeholder = 'бирлик нархи (UZS)';
+    line.append(unit, price);
+    const rm = document.createElement('button'); rm.type = 'button'; rm.textContent = 'Ўчириш';
+    const rec = { name, unit, price };
+    price.addEventListener('input', () => { const d = price.value.replace(/\D/g, ''); price.value = d ? fmt(d) : ''; check(); });
+    [name, unit].forEach(el => el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', check));
+    rm.onclick = () => { wrap.remove(); nsItems.splice(nsItems.indexOf(rec), 1); check(); };
+    wrap.append(name, line, rm);
+    $('nsItems').appendChild(wrap);
+    nsItems.push(rec);
+  }
+  $('addNs').onclick = () => { addNsRow(); check(); };
+  $('nsName').addEventListener('input', check);
+  $('nsPhone').addEventListener('input', check);
+  function setNewSup(on) {
+    newSup = on;
+    show('newSupBlock', on);
+    show('lotBlock', !on && layout.lot);
+    show('noteBlock', !on && layout.noteNo);
+    show('dateBlock', !on && layout.date);
+    show('confirmBlock', !on && layout.confirm);
+    document.querySelectorAll('#contracts .opt').forEach(x => x.classList.toggle('on', on ? x.dataset.new === '1' : x.dataset.new !== '1' && x.dataset.code === chosen));
+    if (on) { chosen = null; if (!nsItems.length) addNsRow(); }
+    check();
+  }
+  if (kind === 'delivery') {
+    const nb = document.createElement('button');
+    nb.className = 'opt'; nb.type = 'button'; nb.dataset.new = '1';
+    const strong = document.createElement('strong'); strong.textContent = '+ Янги етказиб берувчи';
+    const small = document.createElement('small'); small.textContent = 'шартномаси йўқ';
+    nb.append(strong, small);
+    nb.onclick = () => setNewSup(true);
+    $('contracts').appendChild(nb);
+    show('newSupBlock', false);
+  }
+
   function amountValue() {
     const n = Number($('amount').value.replace(/\s/g, ''));
     return Number.isSafeInteger(n) && n > 0 ? n : null;
@@ -465,6 +524,22 @@
       }
       if (!items.length) return { error: 'Камида битта позиция қўшинг.' };
       return { payload: { kind, type: $('ctype').value, contractor, phone, items, due_date: $('cdue').value, note: text } };
+    }
+    if (kind === 'delivery' && newSup) {
+      const name = clean($('nsName').value);
+      const phone = clean($('nsPhone').value);
+      if (!name) return { error: 'Етказиб берувчи номини киритинг.' };
+      if (!phone) return { error: 'Телефон рақамини киритинг.' };
+      const items = [];
+      for (const r of nsItems) {
+        const n = clean(r.name.value);
+        const pr = r.price.value.replace(/\s/g, '');
+        if (!n) return { error: 'Позиция номини киритинг.' };
+        if (!/^\d+$/.test(pr) || Number(pr) <= 0) return { error: `«${n}»: нархни бутун сон билан киритинг.` };
+        items.push({ name: n, unit: r.unit.value, unit_price: Number(pr) });
+      }
+      if (!items.length) return { error: 'Камида битта позиция қўшинг.' };
+      return { payload: { kind, new_supplier: { name, phone, items } } };
     }
     if (kind === 'delivery') {
       const noteNo = clean($('noteNo').value);

@@ -182,6 +182,29 @@ function parseItem(it) {
 }
 
 // Receipt lot: one delivery note, several items. Price comes from the contract, so only name and quantity are sent.
+// Framework supply contract: unit prices only, no volume. Quantity is not part of the price list.
+function parseFrameworkItem(it) {
+  if (!it || typeof it !== 'object') return null;
+  const name = cleanText(it.name, 80);
+  const unit = cleanText(it.unit, 10);
+  const price = parseAmount(String(it.unit_price ?? ''));
+  if (!name || !unit || price === null || price <= 0) return null;
+  return { name, unit, qty: 0, unit_price: price, amount: 0 };
+}
+
+// A supplier created on the receiving page: name, phone and a framework price list. Waits for admin approval.
+function parseNewSupplier(d) {
+  const ns = d.new_supplier;
+  if (!ns || typeof ns !== 'object' || !Array.isArray(ns.items) || !ns.items.length || ns.items.length > 50) return null;
+  const name = cleanText(ns.name, 200);
+  const phone = ns.phone ? cleanText(ns.phone, 30) : null;
+  const items = ns.items.map(parseFrameworkItem);
+  if (!name || phone === null || items.some((it) => it === null)) return null;
+  const itemName = cleanText(items.map((i) => i.name).join(', '), 200);
+  return { kind: 'supplier_contract', type: 'supply', name: itemName, contractor: name, total: 0, note: '', phone,
+    due_date: null, items, from_receipt: true };
+}
+
 function parseReceiptLot(d, todayKey) {
   const contract = typeof d.contract === 'string' && d.contract.trim() ? d.contract.trim().toUpperCase() : null;
   const noteNo = typeof d.note_no === 'string' && NOTE_RE.test(d.note_no.trim()) ? d.note_no.trim() : null;
@@ -232,6 +255,7 @@ function parseWebAppData(raw, todayKey = '1970-01-01') {
   try { d = JSON.parse(raw); } catch { return null; }
   if (!d || typeof d !== 'object') return null;
   const kind = d.kind;
+  if (kind === 'delivery' && d.new_supplier) return parseNewSupplier(d);
   if (kind === 'delivery' && Array.isArray(d.items)) return parseReceiptLot(d, todayKey);
   if (kind === 'delivery') return parseDeliveryData(d, todayKey);
   if (kind === 'act' && Array.isArray(d.lines)) return parseActLines(d);
@@ -1230,41 +1254,20 @@ async function saveReceiptLot(deps, msg, role, f) {
 
   const citems = db.contractItems(contract.id);
   if (!citems.length) return reply(`В договоре ${contract.code} нет позиций. Сначала добавьте позиции в договор.`);
-  const plan = [];
+  // Framework contract: a price list with no volume cap, so every receipt is accepted at the contract price.
+  const rows = [];
   for (const it of f.items) {
     const base = findItem(citems, it.item);
     if (!base) return reply(`В договоре ${contract.code} нет позиции «${it.item}». Выберите позицию из списка договора.`);
-    const remaining = Math.max(base.qty - db.deliveredQtyOfItem(base.id), 0);
-    const over = Math.max(it.qty - remaining, 0);
-    plan.push({ base, qty: it.qty, remaining, over });
-  }
-  const overs = plan.filter((p) => p.over > 0);
-  if (overs.length && !f.confirm) {
-    return reply(`Поставка больше договора ${contract.code}:\n` +
-      overs.map((p) => `• ${p.base.name}: остаток ${fmtQty(p.remaining)} ${p.base.unit}, поставка ${fmtQty(p.qty)}, сверх ${fmtQty(p.over)} ${p.base.unit}`).join('\n') +
-      '\nЕсли верно, отправьте форму снова с подтверждением: добавятся доп. строки, сумма договора вырастет.');
-  }
-
-  const rows = [];
-  const extras = [];
-  for (const p of plan) {
-    let lineId = null;
-    if (p.over > 0) {
-      const ref = db.lastLineNamed(contract.id, p.base.name);
-      const extraAmount = Math.round(p.over * p.base.unit_price);
-      lineId = db.insertContractLine({ contract_id: contract.id, name: p.base.name, amount: extraAmount, ref_line_id: ref?.id ?? null, created_day: f.date });
-      db.addContractTotal(contract.id, extraAmount);
-      extras.push(`доп. строка #${lineId} «${p.base.name}» на ${money(extraAmount, cur)}${ref ? ` (к строке #${ref.id})` : ''}`);
-    }
-    const mat = db.findMaterial(p.base.name);
-    const materialId = mat ? mat.id : db.insertMaterial(p.base.name, null);
-    const amount = Math.round(p.qty * p.base.unit_price);
+    const mat = db.findMaterial(base.name);
+    const materialId = mat ? mat.id : db.insertMaterial(base.name, null);
+    const amount = Math.round(it.qty * base.unit_price);
     const id = db.insertDelivery({
-      supplier_id: supplier.id, material_id: materialId, qty: p.qty, unit: p.base.unit, amount,
-      note_no: f.note_no, delivered_on: f.date, duplicate_ok: p.over > 0 ? 1 : 0, created_by: msg.from.id,
-      note: f.note, contract_id: contract.id, line_id: lineId, contract_item_id: p.base.id,
+      supplier_id: supplier.id, material_id: materialId, qty: it.qty, unit: base.unit, amount,
+      note_no: f.note_no, delivered_on: f.date, duplicate_ok: 0, created_by: msg.from.id,
+      note: f.note, contract_id: contract.id, line_id: null, contract_item_id: base.id,
     });
-    rows.push({ id, name: p.base.name, qty: p.qty, unit: p.base.unit, price: p.base.unit_price, amount });
+    rows.push({ id, name: base.name, qty: it.qty, unit: base.unit, price: base.unit_price, amount });
   }
   const total = rows.reduce((sum, r) => sum + r.amount, 0);
   db.audit(msg.from.id, 'receipt.lot', `${contract.code} ${f.note_no} ${rows.length} items ${total}`);
@@ -1272,7 +1275,7 @@ async function saveReceiptLot(deps, msg, role, f) {
   return reply(`Накладная ${f.note_no} записана по ${contract.code} (${supplier.name}), позиций: ${rows.length}.\n` +
     rows.map((r) => `• ${r.name}: ${fmtQty(r.qty)} ${r.unit} × ${money(r.price, cur)} = ${money(r.amount, cur)}`).join('\n') +
     `\nИтого по накладной: ${money(total, cur)}\nДолг поставщику: ${money(bal.received - bal.paid, cur)}` +
-    (extras.length ? `\nДоп. строки договора: ${extras.join('; ')}. Сумма договора ${contract.code}: ${money(db.getContractById(contract.id).total, cur)}.` : ''));
+    '');
 }
 
 // Work act with several lines. Unit price comes from the contract. Over budget: warning, as for one-line acts.
@@ -1467,7 +1470,8 @@ function nextContractCode(db, type) {
 // Admin contracts are active at once. Any other role's contract is pending until an admin approves it.
 async function saveContract(deps, chatId, userId, role, p) {
   const reply = (t, extra) => deps.tg.sendMessage(chatId, t, extra);
-  if (!can(role, 'contract.propose')) return reply('Договоры создаёт только администратор или контролёр.');
+  const allowed = can(role, 'contract.propose') || (p.from_receipt && can(role, 'delivery.add'));
+  if (!allowed) return reply('Договоры создаёт только администратор или контролёр.');
   const type = p.type ?? 'service';
   if (!p.code) p.code = nextContractCode(deps.db, type);
   if (deps.db.getContract(p.code)) return reply(`Договор ${p.code} уже существует.`);
@@ -1642,6 +1646,7 @@ async function handleUpdate(update, deps) {
     if (f.kind === 'act' && f.lines) return saveActLines(deps, msg, role, f);
     if (f.kind === 'payment') return savePayment(deps, msg, role, f);
     if (f.kind === 'contract') return saveContract(deps, chatId, msg.from.id, role, f);
+    if (f.kind === 'supplier_contract') return saveContract(deps, chatId, msg.from.id, role, f);
     msg = { ...msg, web_app_data: undefined, text: `/${f.kind} ${f.code} ${f.amount} ${f.text}`, caption: undefined };
     return handleUpdate({ message: msg }, deps);
   }

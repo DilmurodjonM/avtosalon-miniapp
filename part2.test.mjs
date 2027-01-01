@@ -84,32 +84,30 @@ test('an item that is not in the contract is refused and nothing is written', as
   assert.equal(deps.db.deliveriesOn(TODAY).length, 0);
 });
 
-test('over the agreed quantity: warns and writes nothing; confirm adds an extra line and raises the total', async () => {
+test('framework price list: a receipt above the old quantity is accepted at the contract price, no extra line', async () => {
   const { deps, last } = setup();
   await supplyWithItems(deps);
-  await webApp(deps, FOREMAN, lot({ items: [{ item: 'Цемент М500', qty: '20' }] }));
-  await webApp(deps, FOREMAN, lot({ note_no: '0458', items: [{ item: 'Цемент М500', qty: '15' }] }));
-  assert.match(last(), /сверх 15 т/);
-  assert.equal(deps.db.deliveriesOn(TODAY).length, 1, 'the warned lot is not written');
   const total0 = deps.db.getContract('SUP-0001').total;
-
-  await webApp(deps, FOREMAN, lot({ note_no: '0458', confirm: true, items: [{ item: 'Цемент М500', qty: '15' }] }));
-  const c = deps.db.getContract('SUP-0001');
-  assert.equal(c.total, total0 + 15 * 800000);
-  const [line] = deps.db.linesOn(TODAY);
-  assert.equal(line.amount, 12000000);
-  assert.equal(line.name, 'Цемент М500');
-  assert.match(last(), /доп\. строка #1 «Цемент М500» на 12,000,000 UZS/);
+  await webApp(deps, FOREMAN, lot({ items: [{ item: 'Цемент М500', qty: '35' }] }));
+  assert.equal(deps.db.deliveriesOn(TODAY).length, 1);
+  assert.equal(deps.db.linesOn(TODAY).length, 0);
+  assert.equal(deps.db.getContract('SUP-0001').total, total0, 'the contract total is not raised');
+  assert.match(last(), /Итого по накладной: 28,000,000 UZS/);
 });
 
-test('a second over-delivery of the same item points back to the previous extra line', async () => {
-  const { deps } = setup();
-  await supplyWithItems(deps);
-  await webApp(deps, FOREMAN, lot({ items: [{ item: 'Цемент М500', qty: '20' }] }));
-  await webApp(deps, FOREMAN, lot({ note_no: '2', confirm: true, items: [{ item: 'Цемент М500', qty: '1' }] }));
-  await webApp(deps, FOREMAN, lot({ note_no: '3', confirm: true, items: [{ item: 'Цемент М500', qty: '2' }] }));
-  const [first, second] = deps.db.linesOn(TODAY);
-  assert.equal(second.ref_line_id, first.id);
+test('a supplier created on the receiving page waits for admin approval before any receipt', async () => {
+  const { deps, last } = setup();
+  const ns = { name: 'ООО Арматура Плюс', phone: '+998901230000', items: [
+    { name: 'Арматура 12', unit: 'т', unit_price: 9000000 }, { name: 'Цемент М500', unit: 'т', unit_price: 800000 } ] };
+  await webApp(deps, FOREMAN, { kind: 'delivery', new_supplier: ns });
+  const c = deps.db.listContracts().find((x) => x.type === 'supply');
+  assert.equal(c.status, 'pending');
+  await webApp(deps, FOREMAN, { kind: 'delivery', contract: c.code, note_no: '1', date: '', items: [{ item: 'Арматура 12', qty: '2' }] });
+  assert.equal(deps.db.deliveriesOn(TODAY).length, 0, 'no receipt while pending');
+  await press(deps, ADMIN, `contract:approve:${c.id}`);
+  await webApp(deps, FOREMAN, { kind: 'delivery', contract: c.code, note_no: '1', date: '', items: [{ item: 'Арматура 12', qty: '2' }] });
+  assert.equal(deps.db.deliveriesOn(TODAY).length, 1);
+  assert.equal(deps.db.deliveriesOn(TODAY)[0].amount, 18000000);
 });
 
 test('receiving refuses a service contract', async () => {
