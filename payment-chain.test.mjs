@@ -26,6 +26,9 @@ function setup() {
 const press = (deps, userId, data) => handleCallback({
   id: 'cb', from: { id: userId }, data, message: { chat: { id: userId } },
 }, deps);
+const text = (deps, userId, t) => handleUpdate({
+  message: { from: { id: userId }, chat: { id: userId }, text: t },
+}, deps);
 const submitAct = (deps, userId) => handleUpdate({
   message: { from: { id: userId }, chat: { id: userId }, text: '/act K1 300000 Бетон' },
 }, deps);
@@ -76,16 +79,19 @@ test('the admin who approved cannot also pay', async () => {
 });
 
 test('happy path: confirm, approve, accountant pays once', async () => {
-  const { deps, last } = setup();
+  const { deps, sent } = setup();
   await submitAct(deps, FOREMAN);
   await press(deps, FOREMAN, 'act:confirm:1');
   await press(deps, ADMIN2, 'act:approve:1');
   await press(deps, ACCOUNTANT, 'pay:pay:1');
+  assert.equal(deps.db.spent(1), 0, 'nothing is paid before the payee is named');
+  await text(deps, ACCOUNTANT, 'Алишер Каримов, +998901234567');
   const act = deps.db.getAct(1);
   assert.equal(act.paid_by, ACCOUNTANT);
   assert.equal(deps.db.spent(1), 300000);
-  assert.match(last().text, /Оплачено/);
+  assert.match(sent.at(-1).text, /оплачен[\s\S]*Получил: Алишер Каримов, тел\. \+998901234567/);
   await press(deps, ACCOUNTANT, 'pay:pay:1');
+  await text(deps, ACCOUNTANT, 'Алишер Каримов, +998901234567');
   assert.equal(deps.db.spent(1), 300000, 'second payment must not be recorded');
 });
 
