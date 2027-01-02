@@ -19,9 +19,33 @@ function parseRoles(s) {
   return map;
 }
 
+// Projects on the first page. Each has its own colour (Bot API 9.4 "style": primary = blue,
+// success = green, danger = red, none = grey) and emoji, so a tile is never taken for another project's.
+// Only the first project opens without a code. The others need a 4-digit code from PROJECT_CODES.
+const PROJECTS = [
+  { key: 'avto2', name: '2 avtosalon qurilishi', emoji: '🔵', style: 'primary', hex: '#2f6fd0', needsCode: false },
+  { key: 'ckd', name: 'CKD qurilishi', emoji: '🟢', style: 'success', hex: '#3f8f4e', needsCode: true },
+  { key: 'nanay', name: 'Nanay Project', emoji: '🔴', style: 'danger', hex: '#b8423a', needsCode: true },
+  { key: 'charger', name: 'Charger Stations', emoji: '⚪', style: null, hex: '#6b7280', needsCode: true },
+];
+const DEFAULT_PROJECT = 'avto2';
+const projectByKey = (key) => PROJECTS.find((p) => p.key === key) ?? null;
+
+// PROJECT_CODES="ckd:1234,nanay:5678,charger:9012"
+function parseProjectCodes(s) {
+  const map = new Map();
+  for (const part of (s || '').split(',').map((x) => x.trim()).filter(Boolean)) {
+    const [key, code] = part.split(':').map((x) => x.trim());
+    if (!projectByKey(key) || !/^\d{4}$/.test(code ?? '')) throw new Error(`Bad PROJECT_CODES entry: "${part}"`);
+    map.set(key, code);
+  }
+  return map;
+}
+
 function loadConfig(env = process.env) {
   if (!env.BOT_TOKEN) throw new Error('BOT_TOKEN is required');
   return {
+    projectCodes: parseProjectCodes(env.PROJECT_CODES || ''),
     botToken: env.BOT_TOKEN,
     dbPath: env.DB_PATH || './data/app.db',
     currency: env.CURRENCY || 'UZS',
@@ -285,10 +309,18 @@ function parsePaymentData(d, todayKey) {
 }
 
 // todayKey: "YYYY-MM-DD" in the business time zone (used for default and limit of entry dates).
+// The Mini App sends the project key (pj) with every form. A form without it is read as before.
 function parseWebAppData(raw, todayKey = '1970-01-01') {
   let d;
   try { d = JSON.parse(raw); } catch { return null; }
   if (!d || typeof d !== 'object') return null;
+  if (d.pj !== undefined && !projectByKey(d.pj)) return null;
+  const f = parseFormData(d, todayKey);
+  if (f && d.pj !== undefined) f.project = d.pj;
+  return f;
+}
+
+function parseFormData(d, todayKey) {
   const kind = d.kind;
   if (kind === 'actpay') return parseActPayment(d);
   if (kind === 'delivery' && d.new_supplier) return parseNewSupplier(d);
@@ -524,6 +556,7 @@ function openStore(file) {
   if (!contractCols.includes('type')) db.exec("ALTER TABLE contracts ADD COLUMN type TEXT NOT NULL DEFAULT 'service'");
   if (!contractCols.includes('supplier_id')) db.exec('ALTER TABLE contracts ADD COLUMN supplier_id INTEGER');
   if (!contractCols.includes('due_date')) db.exec('ALTER TABLE contracts ADD COLUMN due_date TEXT');
+  if (!contractCols.includes('project')) db.exec(`ALTER TABLE contracts ADD COLUMN project TEXT NOT NULL DEFAULT '${DEFAULT_PROJECT}'`);
   const spCols = db.prepare('PRAGMA table_info(supplier_payments)').all().map((c) => c.name);
   if (!spCols.includes('contract_id')) db.exec('ALTER TABLE supplier_payments ADD COLUMN contract_id INTEGER');
   if (!spCols.includes('payee_name')) db.exec('ALTER TABLE supplier_payments ADD COLUMN payee_name TEXT');
@@ -563,10 +596,11 @@ function openStore(file) {
 
   return {
     createContract({ code, name, contractor, total, status = 'active', created_by = null, note = '', type = 'service',
-      supplier_id = null, due_date = null, phone = null, doc_date = null, no_contract = 0, id_no = null, inn = null }) {
-      const r = q(`INSERT INTO contracts (code,name,contractor,total,status,created_by,note,created_at,type,supplier_id,due_date,phone,doc_date,no_contract,id_no,inn)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(code, name, contractor, total, status, created_by, note, now(), type, supplier_id, due_date, phone, doc_date, no_contract, id_no, inn);
+      supplier_id = null, due_date = null, phone = null, doc_date = null, no_contract = 0, id_no = null, inn = null,
+      project = DEFAULT_PROJECT }) {
+      const r = q(`INSERT INTO contracts (code,name,contractor,total,status,created_by,note,created_at,type,supplier_id,due_date,phone,doc_date,no_contract,id_no,inn,project)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(code, name, contractor, total, status, created_by, note, now(), type, supplier_id, due_date, phone, doc_date, no_contract, id_no, inn, project);
       return Number(r.lastInsertRowid);
     },
     countContracts(type) {
@@ -1666,10 +1700,20 @@ function formKinds(role) {
   return map.filter(([, perm]) => can(role, perm)).map(([k]) => k);
 }
 
-function menuKeyboard(role, deps, allContracts) {
+// Buttons of one project. Every button takes the project's colour and emoji, and every form
+// link carries the project key, name and colour, so the form opens for that project only.
+function withStyle(btn, style) { return style ? { ...btn, style } : btn; }
+
+function projectRows() {
+  const btns = PROJECTS.map((p) => withStyle({ text: `${p.emoji} ${p.name}`, callback_data: `proj:${p.key}` }, p.style));
+  return [btns.slice(0, 2), btns.slice(2)];
+}
+
+function menuKeyboard(role, deps, allContracts, proj) {
   const rows = [];
   const base = deps.cfg.appUrl;
-  const contracts = allContracts.filter((c) => c.status === 'active' && !c.no_contract);
+  const contracts = allContracts.filter((c) => c.project === proj.key && c.status === 'active' && !c.no_contract);
+  const pjq = { pj: proj.key, pn: proj.name, pc: proj.hex };
   const contractParam = contracts.map((c) => `${c.code}|${c.name}`).join(';').slice(0, 1500);
   const reportParam = ['ALL|Весь объект', ...contracts.map((c) => `${c.code}|${c.name}`)].join(';').slice(0, 1500);
   const listParam = (names) => names.join(';').slice(0, 1500);
@@ -1680,16 +1724,14 @@ function menuKeyboard(role, deps, allContracts) {
   const itemsOf = (type) => contracts.filter((c) => c.type === type)
     .flatMap((c) => deps.db.contractItems(c.id).map((it) => `${c.code}|${it.name}|${it.unit}|${it.unit_price}`))
     .join(';').slice(0, 1500);
-  // Colors (Bot API 9.4 "style"): primary = blue, success = green, danger = red.
-  const appBtn = (label, kind, style, extra = {}) => ({
-    text: label,
-    style,
-    web_app: { url: `${base}?${new URLSearchParams({ kind, ...extra }).toString()}` },
-  });
-  const cbBtn = (label, callback_data, style) => ({ text: label, callback_data, style });
+  const appBtn = (label, kind, extra = {}) => withStyle({
+    text: `${proj.emoji} ${label}`,
+    web_app: { url: `${base}?${new URLSearchParams({ kind, ...pjq, ...extra }).toString()}` },
+  }, proj.style);
+  const cbBtn = (label, callback_data) => withStyle({ text: `${proj.emoji} ${label}`, callback_data }, proj.style);
   const kinds = formKinds(role);
   if (base && kinds.length) {
-    rows.push([appBtn('Бош саҳифа', 'home', 'primary', {
+    rows.push([appBtn('Бош саҳифа', 'home', {
       k: kinds.join(','), c: contractParam, r: reportParam, sv: serviceParam, sp: supplyParam,
       ws: itemsOf('supply'), wv: itemsOf('service'),
       ci: listParam(deps.db.listCatalogNames()),
@@ -1699,21 +1741,23 @@ function menuKeyboard(role, deps, allContracts) {
   // Same names and order as the Mini App home screen.
   const add = (ok, btn) => { if (ok) rows.push([btn]); };
   const ci = listParam(deps.db.listCatalogNames());
-  const unpaid = listParam(deps.db.approvedUnpaidActs().map((a) => `${a.id}|Акт #${a.id} · ${a.code} · ${money(a.amount, deps.cfg.currency)}`));
-  add(base && can(role, 'contract.propose'), appBtn('Договор (Келишув) - Товар', 'contract', 'primary', { type: 'supply', ci }));
-  add(base && can(role, 'contract.propose'), appBtn('Договор (Келишув) - Хизмат', 'contract', 'primary', { type: 'service', ci }));
-  add(base && can(role, 'delivery.add'), appBtn('Приемка (Кабул килиш) - Товар', 'delivery', 'success', { sp: supplyParam, ws: itemsOf('supply') }));
-  add(base && can(role, 'act.submit'), appBtn('Приемка (Кабул килиш) - Хизмат', 'act', 'primary', { sv: serviceParam, wv: itemsOf('service') }));
-  add(base && can(role, 'payment.add'), appBtn('Оплата (Тулов) - Товар', 'payment', 'success', { sp: supplyParam }));
-  add(base && can(role, 'payment.add'), appBtn('Оплата (Тулов) - Хизмат', 'actpay', 'success', { aa: unpaid }));
-  add(base && can(role, 'act.submit'), appBtn('Отчет за день (Кунлик Хисобот)', 'report', 'success', { c: reportParam }));
-  add(base && can(role, 'expense.add'), appBtn('Кунлик майда харажатлар', 'expense', 'danger', { c: contractParam }));
+  const unpaid = listParam(deps.db.approvedUnpaidActs().filter((a) => a.project === proj.key)
+    .map((a) => `${a.id}|Акт #${a.id} · ${a.code} · ${money(a.amount, deps.cfg.currency)}`));
+  add(base && can(role, 'contract.propose'), appBtn('Договор (Келишув) - Товар', 'contract', { type: 'supply', ci }));
+  add(base && can(role, 'contract.propose'), appBtn('Договор (Келишув) - Хизмат', 'contract', { type: 'service', ci }));
+  add(base && can(role, 'delivery.add'), appBtn('Приемка (Кабул килиш) - Товар', 'delivery', { sp: supplyParam, ws: itemsOf('supply') }));
+  add(base && can(role, 'act.submit'), appBtn('Приемка (Кабул килиш) - Хизмат', 'act', { sv: serviceParam, wv: itemsOf('service') }));
+  add(base && can(role, 'payment.add'), appBtn('Оплата (Тулов) - Товар', 'payment', { sp: supplyParam }));
+  add(base && can(role, 'payment.add'), appBtn('Оплата (Тулов) - Хизмат', 'actpay', { aa: unpaid }));
+  add(base && can(role, 'act.submit'), appBtn('Отчет за день (Кунлик Хисобот)', 'report', { c: reportParam }));
+  add(base && can(role, 'expense.add'), appBtn('Кунлик майда харажатлар', 'expense', { c: contractParam }));
   if (can(role, 'view')) {
-    rows.push([cbBtn('Сводка', 'menu:dashboard', 'primary'), cbBtn('Договоры', 'menu:contracts', 'primary')]);
+    rows.push([cbBtn('Сводка', 'menu:dashboard'), cbBtn('Договоры', `menu:contracts:${proj.key}`)]);
   }
   if (can(role, 'close.day')) {
-    rows.push([cbBtn('Поставщики', 'menu:balances', 'primary'), cbBtn('Сверка дня', 'menu:close', 'primary')]);
+    rows.push([cbBtn('Поставщики', 'menu:balances'), cbBtn('Сверка дня', 'menu:close')]);
   }
+  rows.push([{ text: '← Проекты', callback_data: 'menu:projects' }]);
   return rows;
 }
 
@@ -1728,10 +1772,39 @@ async function setupMenuButton(deps) {
   return true;
 }
 
-async function sendMenu(chatId, role, deps, intro = 'Что вы хотите сделать?') {
-  const rows = menuKeyboard(role, deps, deps.db.listContracts());
-  if (!rows.length) return deps.tg.sendMessage(chatId, 'Для вашей роли пока нет доступных действий. Обратитесь к владельцу.');
+// First page: the four projects. Nothing else is shown until a project is chosen (and its code entered).
+async function sendMenu(chatId, role, deps, intro = 'Выберите проект.') {
+  return deps.tg.sendMessage(chatId, intro, { reply_markup: { inline_keyboard: projectRows() } });
+}
+
+// Second page: the eight form tiles of one project.
+async function sendProjectMenu(chatId, role, deps, proj) {
+  const rows = menuKeyboard(role, deps, deps.db.listContracts(), proj);
+  const intro = rows.length > 1
+    ? `${proj.emoji} ${proj.name}\nВыберите форму.`
+    : `${proj.emoji} ${proj.name}\nДля вашей роли в этом проекте нет доступных форм.`;
   return deps.tg.sendMessage(chatId, intro, { reply_markup: { inline_keyboard: rows } });
+}
+
+// Users who chose a project that needs a code, and wait for the next message with it.
+const pendingProject = new Map();
+
+// A form from one project must not touch another project's contract, act or payment.
+function projectMismatch(deps, f) {
+  if (!f.project || f.kind === 'contract' || f.kind === 'supplier_contract') return null;
+  const wrongOf = (c) => (c && c.project !== f.project
+    ? `Договор ${c.code} относится к проекту «${projectByKey(c.project)?.name ?? c.project}». Откройте форму из этого проекта.`
+    : null);
+  if (f.kind === 'actpay') {
+    const a = deps.db.getAct(f.act);
+    return wrongOf(a && deps.db.getContractById(a.contract_id));
+  }
+  const codes = [f.contract, f.code].filter((x) => typeof x === 'string' && x && x !== 'ALL');
+  for (const code of codes) {
+    const bad = wrongOf(deps.db.getContract(code));
+    if (bad) return bad;
+  }
+  return null;
 }
 
 async function handleUpdate(update, deps) {
@@ -1752,6 +1825,8 @@ async function handleUpdate(update, deps) {
   if (msg.web_app_data) {
     const f = parseWebAppData(msg.web_app_data.data, localDayKey(new Date(), deps.cfg.timeZone));
     if (!f) return reply('Данные формы не прошли проверку. Проверьте поля и заполните форму заново.');
+    const wrong = projectMismatch(deps, f);
+    if (wrong) return reply(wrong);
     if (f.kind === 'report') return saveReport(deps, msg, role, f);
     if (f.kind === 'delivery' && f.lot) return saveReceiptLot(deps, msg, role, f);
     if (f.kind === 'delivery') return saveDelivery(deps, msg, role, f);
@@ -1770,6 +1845,15 @@ async function handleUpdate(update, deps) {
   const text = (msg.text ?? msg.caption ?? '').trim();
   if (text.startsWith('/')) { contractFlows.delete(msg.from.id); payFlows.delete(msg.from.id); } // a command cancels an unfinished entry
   else if (contractFlows.has(msg.from.id)) return contractFlowStep(deps, chatId, msg.from.id, role, text);
+  // Waiting for the 4-digit code of a project chosen on the first page.
+  if (!text.startsWith('/') && pendingProject.has(msg.from.id)) {
+    const proj = projectByKey(pendingProject.get(msg.from.id));
+    if (text === deps.cfg.projectCodes.get(proj.key)) {
+      pendingProject.delete(msg.from.id);
+      return sendProjectMenu(chatId, role, deps, proj);
+    }
+    return reply(`Код неверный. Введите 4-значный код проекта «${proj.name}» или нажмите /start.`);
+  }
   const m = text.match(/^\/(\w+)(?:@\w+)?\s*([\s\S]*)$/);
   if (!m) return sendMenu(chatId, role, deps); // любое обычное сообщение показывает кнопки
   const cmd = m[1].toLowerCase();
@@ -1780,6 +1864,7 @@ async function handleUpdate(update, deps) {
   switch (cmd) {
     case 'start':
     case 'menu':
+      pendingProject.delete(msg.from.id);
       return sendMenu(chatId, role, deps);
 
     case 'help':
@@ -1894,6 +1979,24 @@ async function handleCallback(cb, deps) {
   const answer = (text, alert = false) => deps.tg.answerCallbackQuery(cb.id, text, alert);
   const role = deps.cfg.roles.get(cb.from.id);
   const [kind, action, idStr] = (cb.data || '').split(':');
+  if (kind === 'proj') {
+    if (!role) return answer('Доступ закрыт.', true);
+    const proj = projectByKey(action);
+    if (!proj) return answer('Проект не найден.', true);
+    await answer('');
+    const chatId = cb.message.chat.id;
+    if (!proj.needsCode) return sendProjectMenu(chatId, role, deps, proj);
+    if (!deps.cfg.projectCodes.has(proj.key)) {
+      return deps.tg.sendMessage(chatId, `Код проекта «${proj.name}» не задан. Владелец: добавьте PROJECT_CODES.`);
+    }
+    pendingProject.set(cb.from.id, proj.key);
+    return deps.tg.sendMessage(chatId, `${proj.emoji} ${proj.name}\nВведите 4-значный код проекта.`);
+  }
+  if (kind === 'menu' && action === 'projects') {
+    if (!role) return answer('Доступ закрыт.', true);
+    await answer('');
+    return sendMenu(cb.message.chat.id, role, deps);
+  }
   if (kind === 'menu' && action === 'newcontract') {
     if (!can(role, 'contract.propose')) return answer('Нет доступа.', true);
     await answer('');
@@ -1921,7 +2024,8 @@ async function handleCallback(cb, deps) {
     const chatId = cb.message.chat.id;
     if (action === 'dashboard') return deps.tg.sendMessage(chatId, buildDashboard(deps));
     if (action === 'contracts') {
-      const rows = deps.db.listContracts();
+      const proj = projectByKey(idStr);
+      const rows = deps.db.listContracts().filter((c) => !proj || c.project === proj.key);
       if (!rows.length) return deps.tg.sendMessage(chatId, 'Договоров пока нет. Их добавляет администратор.');
       return deps.tg.sendMessage(chatId, rows.map((c) => contractListLine(c, deps.cfg.currency)).join('\n\n'));
     }

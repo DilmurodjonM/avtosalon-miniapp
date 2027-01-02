@@ -179,12 +179,14 @@ test('daily close: accountant closes the day once; the second press is refused',
 test('menu: foreman gets the delivery form; accountant gets payment and close buttons', async () => {
   const { deps, sent } = setup();
   await handleUpdate({ message: { from: { id: 3 }, chat: { id: 3 }, text: '/start' } }, deps);
-  const foremanButtons = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.text);
+  await handleCallback({ id: 'cb', from: { id: 3 }, data: 'proj:avto2', message: { chat: { id: 3 } } }, deps);
+  const foremanButtons = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.text.replace(/^\S+ /, ''));
   assert.ok(foremanButtons.includes('Приемка (Кабул килиш) - Товар'));
   assert.ok(!foremanButtons.includes('Оплата (Тулов) - Товар'));
 
   await handleUpdate({ message: { from: { id: 2 }, chat: { id: 2 }, text: '/start' } }, deps);
-  const accountantButtons = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.text);
+  await handleCallback({ id: 'cb', from: { id: 2 }, data: 'proj:avto2', message: { chat: { id: 2 } } }, deps);
+  const accountantButtons = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.text.replace(/^\S+ /, ''));
   assert.ok(accountantButtons.includes('Оплата (Тулов) - Товар'));
   assert.ok(accountantButtons.includes('Сверка дня'));
   assert.ok(!accountantButtons.includes('Приемка (Кабул килиш) - Товар'));

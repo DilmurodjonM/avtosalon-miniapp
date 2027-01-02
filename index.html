@@ -225,10 +225,16 @@
   const T = TEXT[kind];
   // Each form has its own accent: button, header line, and home tile.
   const ACCENT = { home: '#3f8f8a', act: '#3f8f8a', expense: '#b07a3c', report: '#5b7fa6', delivery: '#6f8f4e', payment: '#8b5e7e', contract: '#9c8442', actpay: '#8b5e7e' };
-  document.documentElement.style.setProperty('--gold', ACCENT[kind] || ACCENT.act);
-  document.documentElement.style.setProperty('--gold-hi', ACCENT[kind] || ACCENT.act);
-  document.querySelector('.bar').style.borderBottom = '3px solid ' + (ACCENT[kind] || ACCENT.act);
-  $('title').textContent = T.title;
+  // The bot sends the project (pj), its name (pn) and its colour (pc). The colour replaces the form accent,
+  // so each project looks different and a form is never opened in the wrong project by mistake.
+  const PJ = params.get('pj') || '';
+  const PN = params.get('pn') || '';
+  const PC = params.get('pc') || '';
+  const accent = k => PC || ACCENT[k] || ACCENT.act;
+  document.documentElement.style.setProperty('--gold', accent(kind));
+  document.documentElement.style.setProperty('--gold-hi', accent(kind));
+  document.querySelector('.bar').style.borderBottom = '3px solid ' + accent(kind);
+  $('title').textContent = (PN ? PN + ' · ' : '') + T.title;
   $('sub').textContent = T.sub;
 
   // Home: big tiles, one tap to each form. Tiles keep the same URL parameters and change only kind.
@@ -244,6 +250,7 @@
   ];
   if (kind === 'home') {
     document.body.classList.add('home');
+    if (!PJ) { $('sub').textContent = 'Аввал ботда проектни танланг.'; return; }
     const allowed = (params.get('k') || '').split(',').filter(Boolean);
     const hp = new URLSearchParams(location.search);
     TILES.filter(t => !allowed.length || allowed.includes(t.kind)).forEach(t => {
@@ -251,7 +258,7 @@
       if (t.type) hp.set('type', t.type); else hp.delete('type');
       const a = document.createElement('a');
       a.className = 'tile';
-      a.style.borderLeftColor = ACCENT[t.kind];
+      a.style.borderLeftColor = accent(t.kind);
       a.href = '?' + hp.toString();
       const strong = document.createElement('strong'); strong.textContent = t.title;
       const small = document.createElement('small'); small.textContent = t.sub;
@@ -691,6 +698,7 @@
   };
 
   function send(payload) {
+    if (PJ) payload = JSON.stringify({ ...JSON.parse(payload), pj: PJ }); // the bot checks the project of every form
     if (tg && tg.sendData) {
       tg.sendData(payload); // Telegram ёпади, бот маълумотни сақлайди.
     } else {

@@ -12,3 +12,8 @@ so /start also sends the form buttons. Buttons are colored with the Bot API 9.4 
 (blue = primary, green = success, red = danger).
 
 Tests: `node --test *.test.mjs` (Node 22.13 or newer).
+
+Projects (first page): 2 avtosalon qurilishi, CKD qurilishi, Nanay Project, Charger Stations.
+Each project has its own colour and emoji, and its own home tiles. Every form is tagged with its project,
+and a form cannot use a contract of another project. Only 2 avtosalon qurilishi opens without a code.
+Set the other three codes in the bot environment: PROJECT_CODES="ckd:1234,nanay:5678,charger:9012" (4 digits each).

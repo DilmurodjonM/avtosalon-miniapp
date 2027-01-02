@@ -26,7 +26,7 @@ const text = (deps, userId, t) => handleUpdate({
 const press = (deps, userId, data, chat = userId) => handleCallback({
   id: 'cb', from: { id: userId }, data, message: { chat: { id: chat } },
 }, deps);
-const buttons = (sent) => sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.text);
+const buttons = (sent) => sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.text.replace(/^\S+ /, ''));
 
 async function enterContract(deps, userId, [code, name, contractor, total]) {
   await press(deps, userId, 'menu:newcontract');
@@ -40,10 +40,12 @@ test('button is on /start for admin, controller and accountant, not for foreman'
   const { deps, sent } = setup();
   for (const id of [1, 4, 2]) {
     await text(deps, id, '/start');
+    await press(deps, id, 'proj:avto2');
     assert.ok(buttons(sent).includes('Договор (Келишув) - Товар'), `user ${id} should see the button`);
   }
   for (const id of [3]) {
     await text(deps, id, '/start');
+    await press(deps, id, 'proj:avto2');
     assert.ok(!buttons(sent).includes('Договор (Келишув) - Товар'), `user ${id} should not see the button`);
   }
 });

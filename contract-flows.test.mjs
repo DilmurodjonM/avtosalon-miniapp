@@ -2,7 +2,7 @@
 // Run: node --test contract-flows.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadConfig, openStore, handleUpdate, createMoySklad, localDayKey, buildDailyClose, isLate, contractOwed } from './bot.mjs';
+import { loadConfig, openStore, handleUpdate, createMoySklad, localDayKey, buildDailyClose, isLate, contractOwed, handleCallback } from './bot.mjs';
 
 const TZ = 'Asia/Tashkent';
 const TODAY = localDayKey(new Date(), TZ);
@@ -136,6 +136,7 @@ test('menu: act gets service contracts only; delivery and payment get supply con
   await supplyContract(deps);
   await webApp(deps, 1, { kind: 'contract', code: 'K1', name: 'Каркас', contractor: 'ООО Строй', total: 5000000, note: '' });
   await handleUpdate({ message: { from: { id: 1 }, chat: { id: 1 }, text: '/start' } }, deps);
+  await handleCallback({ id: 'cb', from: { id: 1 }, data: 'proj:avto2', message: { chat: { id: 1 } } }, deps);
   const urls = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.web_app?.url).filter(Boolean);
   const param = (kind, key) => new URL(urls.find((u) => u.includes(`kind=${kind}`))).searchParams.get(key);
   assert.equal(param('act', 'sv'), 'K1|Каркас');
@@ -199,6 +200,7 @@ test('payment: the payee name and phone are required for a contract payment', as
 test('the controller can pay; the admin who approves still cannot pay an act', async () => {
   const { deps, sent } = setup();
   await handleUpdate({ message: { from: { id: 4 }, chat: { id: 4 }, text: '/start' } }, deps);
-  const buttons = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.text);
+  await handleCallback({ id: 'cb', from: { id: 4 }, data: 'proj:avto2', message: { chat: { id: 4 } } }, deps);
+  const buttons = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.text.replace(/^\S+ /, ''));
   assert.ok(buttons.includes('Оплата (Тулов) - Хизмат'));
 });

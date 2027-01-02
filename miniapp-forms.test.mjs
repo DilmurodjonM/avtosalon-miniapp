@@ -31,7 +31,7 @@ const press = (deps, userId, data) => handleCallback({
 const contractForm = (over = {}) => ({
   kind: 'contract', code: 'k2', name: 'Офис', contractor: 'ООО Строй', total: '120 000 000', note: 'Второй этаж', ...over,
 });
-const allButtons = (sent) => sent.flatMap((m) => (m.extra.reply_markup?.inline_keyboard ?? []).flat().map((b) => b.text));
+const allButtons = (sent) => sent.flatMap((m) => (m.extra.reply_markup?.inline_keyboard ?? []).flat().map((b) => b.text.replace(/^\S+ /, '')));
 
 test('parseWebAppData: contract form gets an upper-case code, a whole total and a remark', () => {
   const f = parseWebAppData(JSON.stringify(contractForm()), TODAY);
@@ -101,9 +101,11 @@ test('menu: the contract form button is shown to admin and controller, not to fo
   const { deps, sent } = setup();
   for (const id of [1, 4]) {
     await handleUpdate({ message: { from: { id }, chat: { id }, text: '/start' } }, deps);
+  await handleCallback({ id: 'cb', from: { id: id }, data: 'proj:avto2', message: { chat: { id: id } } }, deps);
     assert.ok(sent.at(-1).extra.reply_markup.inline_keyboard.flat().some((b) => b.web_app?.url.includes('kind=contract')), `user ${id}`);
   }
   await handleUpdate({ message: { from: { id: 3 }, chat: { id: 3 }, text: '/start' } }, deps);
+  await handleCallback({ id: 'cb', from: { id: 3 }, data: 'proj:avto2', message: { chat: { id: 3 } } }, deps);
   assert.ok(!sent.at(-1).extra.reply_markup.inline_keyboard.flat().some((b) => b.web_app?.url.includes('kind=contract')));
 });
 
@@ -111,9 +113,13 @@ test('menu buttons are colored: every button has a valid style', async () => {
   const { deps, sent } = setup();
   for (const id of [1, 2, 3]) {
     await handleUpdate({ message: { from: { id }, chat: { id }, text: '/start' } }, deps);
+  await handleCallback({ id: 'cb', from: { id: id }, data: 'proj:avto2', message: { chat: { id: id } } }, deps);
     const buttons = sent.at(-1).extra.reply_markup.inline_keyboard.flat();
     assert.ok(buttons.length > 0);
-    for (const b of buttons) assert.ok(['primary', 'success', 'danger'].includes(b.style), `${id}: ${b.text}`);
+    for (const b of buttons) {
+      if (b.callback_data === 'menu:projects' || b.callback_data?.startsWith('proj:')) continue;
+      assert.ok(['primary', 'success', 'danger', undefined].includes(b.style), `${id}: ${b.text}`);
+    }
   }
 });
 
@@ -139,6 +145,7 @@ test('setupMenuButton does nothing when APP_URL is empty', async () => {
 test('home button lists only the forms this role may open', async () => {
   const { deps, sent } = setup();
   await handleUpdate({ message: { from: { id: 3 }, chat: { id: 3 }, text: '/start' } }, deps);
+  await handleCallback({ id: 'cb', from: { id: 3 }, data: 'proj:avto2', message: { chat: { id: 3 } } }, deps);
   const home = sent.at(-1).extra.reply_markup.inline_keyboard.flat().find((b) => b.web_app?.url.includes('kind=home'));
   assert.ok(home, 'foreman gets a home button');
   const k = new URL(home.web_app.url).searchParams.get('k').split(',');

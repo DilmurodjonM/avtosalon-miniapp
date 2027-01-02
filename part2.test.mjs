@@ -181,6 +181,7 @@ test('menu: the delivery button carries the supply items with prices; the act bu
   await supplyWithItems(deps);
   await serviceWithItems(deps);
   await handleUpdate({ message: { from: { id: FOREMAN }, chat: { id: FOREMAN }, text: '/start' } }, deps);
+  await handleCallback({ id: 'cb', from: { id: FOREMAN }, data: 'proj:avto2', message: { chat: { id: FOREMAN } } }, deps);
   const urls = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.web_app?.url).filter(Boolean);
   const get = (kind, key) => new URL(urls.find((u) => u.includes(`kind=${kind}`))).searchParams.get(key);
   assert.ok(get('delivery', 'ws').includes('SUP-0001|Цемент М500|т|800000'));
@@ -215,6 +216,7 @@ test('a second act for the same team reuses its record; the menu does not offer 
   await webApp(deps, FOREMAN, act);
   assert.equal(deps.db.getAct(2).contract_id, deps.db.getAct(1).contract_id);
   await handleUpdate({ message: { from: { id: ADMIN }, chat: { id: ADMIN }, text: '/start' } }, deps);
+  await handleCallback({ id: 'cb', from: { id: ADMIN }, data: 'proj:avto2', message: { chat: { id: ADMIN } } }, deps);
   const urls = sent.at(-1).extra.reply_markup.inline_keyboard.flat().map((b) => b.web_app?.url).filter(Boolean);
   const sv = new URL(urls.find((u) => u.includes('kind=act'))).searchParams.get('sv') ?? '';
   assert.ok(!sv.includes('NC-'), 'no-contract records are not offered as contracts');
@@ -259,7 +261,8 @@ test('team details: name and phone only; an individual ID or a company INN, each
 test('menu follows the business sequence, with the same names as the home tiles', async () => {
   const { deps, sent } = setup();
   await handleUpdate({ message: { from: { id: ADMIN }, chat: { id: ADMIN }, text: '/start' } }, deps);
-  const labels = sent.at(-1).extra.reply_markup.inline_keyboard.map((r) => r[0].text);
+  await handleCallback({ id: 'cb', from: { id: ADMIN }, data: 'proj:avto2', message: { chat: { id: ADMIN } } }, deps);
+  const labels = sent.at(-1).extra.reply_markup.inline_keyboard.map((r) => r[0].text.replace(/^\S+ /, ''));
   const order = ['Договор (Келишув) - Товар', 'Договор (Келишув) - Хизмат', 'Приемка (Кабул килиш) - Товар',
     'Приемка (Кабул килиш) - Хизмат', 'Оплата (Тулов) - Товар', 'Оплата (Тулов) - Хизмат',
     'Отчет за день (Кунлик Хисобот)', 'Кунлик майда харажатлар'];
