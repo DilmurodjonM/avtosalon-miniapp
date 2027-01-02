@@ -17,3 +17,6 @@ Projects (first page): 2 avtosalon qurilishi, CKD qurilishi, Nanay Project, Char
 Each project has its own colour and emoji, and its own home tiles. Every form is tagged with its project,
 and a form cannot use a contract of another project. Only 2 avtosalon qurilishi opens without a code.
 Set the other three codes in the bot environment: PROJECT_CODES="ckd:1234,nanay:5678,charger:9012" (4 digits each).
+
+Staff salary: the "Ходимлар маоши" tile (accountant and admin) records a salary with the staff name and month in the text.
+Expenses: "Бошқа харажатлар" plus three tiles for electricity, water and internet. Their category is written in front of the description.

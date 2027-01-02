@@ -265,7 +265,7 @@ test('menu follows the business sequence, with the same names as the home tiles'
   const labels = sent.at(-1).extra.reply_markup.inline_keyboard.map((r) => r[0].text.replace(/^\S+ /, ''));
   const order = ['Договор (Келишув) - Товар', 'Договор (Келишув) - Хизмат', 'Приемка (Кабул килиш) - Товар',
     'Приемка (Кабул килиш) - Хизмат', 'Оплата (Тулов) - Товар', 'Оплата (Тулов) - Хизмат',
-    'Отчет за день (Кунлик Хисобот)', 'Кунлик майда харажатлар'];
+    'Отчет за день (Кунлик Хисобот)', 'Бошқа харажатлар', 'Ходимлар маоши'];
   assert.deepEqual(labels.filter((l) => order.includes(l)), order);
 });
 

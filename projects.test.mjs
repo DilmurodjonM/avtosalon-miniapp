@@ -108,3 +108,33 @@ test('PROJECT_CODES must be 4 digits for a known project', () => {
   assert.throws(() => loadConfig({ BOT_TOKEN: 't', PROJECT_CODES: 'ckd:12' }));
   assert.throws(() => loadConfig({ BOT_TOKEN: 't', PROJECT_CODES: 'foo:1234' }));
 });
+
+test('salary form: accountant saves a staff salary for the project; foreman is refused', async () => {
+  const { deps, sent } = setup();
+  await webApp(deps, 2, { kind: 'salary', pj: 'ckd', text: 'Азизов Шавкат, январь', amount: '4 500 000' });
+  assert.match(sent.at(-1).text, /Ходим маоши #1 ёзилди/);
+  const saved = deps.db.listSalaries();
+  assert.equal(saved.length, 1);
+  assert.deepEqual([saved[0].project, saved[0].staff, saved[0].amount], ['ckd', 'Азизов Шавкат, январь', 4500000]);
+  await webApp(deps, 3, { kind: 'salary', text: 'Кимдир', amount: '100' });
+  assert.match(sent.at(-1).text, /Нет доступа/);
+  assert.equal(deps.db.listSalaries().length, 1);
+});
+
+test('salary tile is on the project home for accountant, not for foreman', async () => {
+  const { deps, sent } = setup();
+  await press(deps, 2, 'proj:avto2');
+  const urls = rows(sent).flat().map((b) => b.web_app?.url).filter(Boolean);
+  assert.ok(urls.some((u) => u.includes('kind=salary')));
+  await press(deps, 3, 'proj:avto2');
+  assert.ok(!rows(sent).flat().some((b) => b.web_app?.url?.includes('kind=salary')));
+});
+
+test('electricity, water and internet expenses carry their category into the description', () => {
+  const base = { kind: 'expense', code: 'K1', amount: '250 000', text: 'Март' };
+  assert.equal(parseWebAppData(JSON.stringify({ ...base, cat: 'electricity' }), TODAY).text, 'Электр энергия: Март');
+  assert.equal(parseWebAppData(JSON.stringify({ ...base, cat: 'water' }), TODAY).text, 'Сув: Март');
+  assert.equal(parseWebAppData(JSON.stringify({ ...base, cat: 'internet' }), TODAY).text, 'Интернет: Март');
+  assert.equal(parseWebAppData(JSON.stringify({ ...base, cat: 'rent' }), TODAY), null);
+  assert.equal(parseWebAppData(JSON.stringify({ ...base }), TODAY).text, 'Март');
+});

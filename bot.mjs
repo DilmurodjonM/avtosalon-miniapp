@@ -69,9 +69,9 @@ function loadConfig(env = process.env) {
 // Pure business rules. No I/O, so they are easy to test.
 
 const PERMS = {
-  admin: new Set(['contract.create', 'contract.propose', 'budget.set', 'act.submit', 'act.approve', 'expense.add', 'sync.retry', 'view',
+  admin: new Set(['contract.create', 'contract.propose', 'budget.set', 'act.submit', 'act.approve', 'expense.add', 'salary.add', 'sync.retry', 'view',
     'delivery.add', 'payment.add', 'close.day']),
-  accountant: new Set(['contract.propose', 'expense.add', 'view', 'payment.add', 'close.day']),
+  accountant: new Set(['contract.propose', 'expense.add', 'salary.add', 'view', 'payment.add', 'close.day']),
   foreman: new Set(['act.submit', 'act.confirm', 'view', 'delivery.add']),
   // Controller (Shavkat): may propose a contract; it stays pending until an admin approves it.
   controller: new Set(['contract.propose', 'view', 'payment.add']),
@@ -114,6 +114,17 @@ function parseEntryArgs(args) {
   const text = m[3].trim();
   if (!isValidCode(code) || amount === null || !text) return null;
   return { code, amount, text };
+}
+
+// Expense categories from the Mini App tiles. The category is written in front of the description.
+const EXPENSE_CATS = { electricity: 'Электр энергия', water: 'Сув', internet: 'Интернет' };
+
+// Staff salary from the Mini App: staff name and month in the text, amount in whole UZS.
+function parseSalaryData(d) {
+  const staff = cleanText(d.text, 200);
+  const amount = parseAmount(String(d.amount ?? ''));
+  if (!staff || amount === null) return null;
+  return { kind: 'salary', staff, amount };
 }
 
 // Mini App payload: {"kind":"act"|"expense","code":"K1","amount":400000,"text":"Concrete"}
@@ -328,6 +339,7 @@ function parseFormData(d, todayKey) {
   if (kind === 'delivery') return parseDeliveryData(d, todayKey);
   if (kind === 'act' && Array.isArray(d.lines)) return parseActLines(d);
   if (kind === 'payment') return parsePaymentData(d, todayKey);
+  if (kind === 'salary') return parseSalaryData(d);
   if (kind === 'contract') return parseContractData(d);
   if (kind === 'report') {
     const rc = typeof d.code === 'string' ? d.code.trim().toUpperCase() : '';
@@ -340,7 +352,9 @@ function parseFormData(d, todayKey) {
   }
   const code = typeof d.code === 'string' ? d.code.trim().toUpperCase() : '';
   const amount = parseAmount(String(d.amount ?? ''));
-  const text = typeof d.text === 'string' ? d.text.replace(/\s+/g, ' ').trim() : '';
+  let text = typeof d.text === 'string' ? d.text.replace(/\s+/g, ' ').trim() : '';
+  if (d.cat !== undefined && (kind !== 'expense' || !EXPENSE_CATS[d.cat])) return null;
+  if (d.cat) text = `${EXPENSE_CATS[d.cat]}: ${text}`;
   if (!['act', 'expense'].includes(kind) || !isValidCode(code) || amount === null || !text) return null;
   if (text.length > 300) return null;
   return { kind, code, amount, text };
@@ -525,6 +539,14 @@ CREATE TABLE IF NOT EXISTS act_lines (
   qty REAL NOT NULL,
   unit_price INTEGER NOT NULL,
   amount INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS salaries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL,
+  staff TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  created_by INTEGER,
+  created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -769,6 +791,14 @@ function openStore(file) {
         paymentsToday: sumPaid.n,
         failedSync: q(`SELECT COUNT(*) AS n FROM payments WHERE ms_status='failed'`).get().n,
       };
+    },
+
+    listSalaries() {
+      return q('SELECT * FROM salaries ORDER BY id').all();
+    },
+    createSalary({ project, staff, amount, created_by }) {
+      return Number(q('INSERT INTO salaries (project,staff,amount,created_by,created_at) VALUES (?,?,?,?,?)')
+        .run(project, staff, amount, created_by, now()).lastInsertRowid);
     },
 
     createReport({ contract_code, workers, text, submitted_by }) {
@@ -1490,6 +1520,15 @@ async function savePayment(deps, msg, role, f) {
 }
 
 // Balances per supplier (received, paid, owed) and per material (main item with its substitutes).
+async function saveSalary(deps, msg, role, f) {
+  const reply = (t) => deps.tg.sendMessage(msg.chat.id, t);
+  if (!can(role, 'salary.add')) return reply('Нет доступа.');
+  const id = deps.db.createSalary({ project: f.project ?? DEFAULT_PROJECT, staff: f.staff, amount: f.amount, created_by: msg.from.id });
+  deps.db.audit(msg.from.id, 'salary.add', `#${id} ${f.amount}`);
+  const proj = projectByKey(f.project ?? DEFAULT_PROJECT);
+  return reply(`Ходим маоши #${id} ёзилди: ${money(f.amount, deps.cfg.currency)} · ${f.staff}${proj ? ` · ${proj.name}` : ''}.`);
+}
+
 function buildBalances(deps) {
   const { db, cfg } = deps;
   const cur = cfg.currency;
@@ -1696,7 +1735,7 @@ function contractNotActiveText(c) {
 // Form kinds a role may open from the Mini App home tiles.
 function formKinds(role) {
   const map = [['contract', 'contract.propose'], ['act', 'act.submit'], ['report', 'act.submit'],
-    ['delivery', 'delivery.add'], ['payment', 'payment.add'], ['expense', 'expense.add']];
+    ['delivery', 'delivery.add'], ['payment', 'payment.add'], ['expense', 'expense.add'], ['salary', 'salary.add']];
   return map.filter(([, perm]) => can(role, perm)).map(([k]) => k);
 }
 
@@ -1750,7 +1789,11 @@ function menuKeyboard(role, deps, allContracts, proj) {
   add(base && can(role, 'payment.add'), appBtn('Оплата (Тулов) - Товар', 'payment', { sp: supplyParam }));
   add(base && can(role, 'payment.add'), appBtn('Оплата (Тулов) - Хизмат', 'actpay', { aa: unpaid }));
   add(base && can(role, 'act.submit'), appBtn('Отчет за день (Кунлик Хисобот)', 'report', { c: reportParam }));
-  add(base && can(role, 'expense.add'), appBtn('Кунлик майда харажатлар', 'expense', { c: contractParam }));
+  add(base && can(role, 'expense.add'), appBtn('Бошқа харажатлар', 'expense', { c: contractParam }));
+  for (const cat of Object.keys(EXPENSE_CATS)) {
+    add(base && can(role, 'expense.add'), appBtn(EXPENSE_CATS[cat], 'expense', { c: contractParam, cat }));
+  }
+  add(base && can(role, 'salary.add'), appBtn('Ходимлар маоши', 'salary', {}));
   if (can(role, 'view')) {
     rows.push([cbBtn('Сводка', 'menu:dashboard'), cbBtn('Договоры', `menu:contracts:${proj.key}`)]);
   }
@@ -1832,6 +1875,7 @@ async function handleUpdate(update, deps) {
     if (f.kind === 'delivery') return saveDelivery(deps, msg, role, f);
     if (f.kind === 'act' && f.lines) return saveActLines(deps, msg, role, f);
     if (f.kind === 'payment') return savePayment(deps, msg, role, f);
+    if (f.kind === 'salary') return saveSalary(deps, msg, role, f);
     if (f.kind === 'contract') return saveContract(deps, chatId, msg.from.id, role, f);
     if (f.kind === 'supplier_contract') return saveContract(deps, chatId, msg.from.id, role, f);
     if (f.kind === 'actpay') return payActWithPayee(deps, chatId, msg.from.id, role, f.act, f.payee_name, f.payee_phone);

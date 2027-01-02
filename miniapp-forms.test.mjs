@@ -151,7 +151,7 @@ test('home button lists only the forms this role may open', async () => {
   const k = new URL(home.web_app.url).searchParams.get('k').split(',');
   assert.ok(k.includes('delivery') && k.includes('act'));
   assert.ok(!k.includes('expense') && !k.includes('contract') && !k.includes('payment'));
-  assert.deepEqual(formKinds('accountant').sort(), ['contract', 'expense', 'payment']);
+  assert.deepEqual(formKinds('accountant').sort(), ['contract', 'expense', 'payment', 'salary']);
 });
 
 test('contract list shows paid, partly paid or not paid, with paid and remaining amounts', async () => {

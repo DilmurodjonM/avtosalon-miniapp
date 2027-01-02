@@ -192,7 +192,7 @@
   if (tg) { tg.ready(); tg.expand(); }
 
   const params = new URLSearchParams(location.search);
-  const KINDS = ['home', 'act', 'expense', 'report', 'delivery', 'payment', 'contract', 'actpay'];
+  const KINDS = ['home', 'act', 'expense', 'report', 'delivery', 'payment', 'contract', 'actpay', 'salary'];
   const kind = KINDS.includes(params.get('kind')) ? params.get('kind') : 'home';
   const srcKey = { report: 'r', act: 'sv', delivery: 'sp', payment: 'sp', actpay: 'aa' }[kind] || 'c';
   const contractSrc = params.get(srcKey) || (srcKey === 'c' || srcKey === 'r' ? (params.get('c') || '') : '');
@@ -215,6 +215,7 @@
   const TEXT = {
     home:     { title: 'Avtosalon 2 Qurilishi', sub: 'Выберите форму.' },
     act:      { title: 'Янги акт', sub: 'Шартномани танланг, суммани киритинг ва ишни ёзинг. Акт аввал прораб, кейин администратор томонидан тасдиқланади.', desc: 'Бажарилган иш', amount: 'Сумма' },
+    salary:   { title: 'Ходимлар маоши', sub: 'Ходим исмини ва ойни ёзинг, суммани киритинг.', desc: 'Ходим исми ва ой', amount: 'Маош суммаси' },
     expense:  { title: 'Янги харажат', sub: 'Шартномани танланг, суммани киритинг ва тўлов нима учунлигини ёзинг.', desc: 'Нима учун тўлов', amount: 'Сумма' },
     report:   { title: 'Кунлик ҳисобот', sub: 'Объектни танланг, одамлар сонини ва бугун нима қилинганини қисқача ёзинг.', desc: 'Бугун нима қилинди' },
     delivery: { title: 'Материал етказиб бериш', sub: 'Нима келтирилганини ёзинг. Қоғоздаги накладной рақами мажбурий.', desc: 'Изоҳ (ихтиёрий)', amount: 'Етказиб бериш суммаси' },
@@ -224,17 +225,19 @@
   };
   const T = TEXT[kind];
   // Each form has its own accent: button, header line, and home tile.
-  const ACCENT = { home: '#3f8f8a', act: '#3f8f8a', expense: '#b07a3c', report: '#5b7fa6', delivery: '#6f8f4e', payment: '#8b5e7e', contract: '#9c8442', actpay: '#8b5e7e' };
+  const ACCENT = { home: '#3f8f8a', act: '#3f8f8a', expense: '#b07a3c', salary: '#5c6f8a', report: '#5b7fa6', delivery: '#6f8f4e', payment: '#8b5e7e', contract: '#9c8442', actpay: '#8b5e7e' };
   // The bot sends the project (pj), its name (pn) and its colour (pc). The colour replaces the form accent,
   // so each project looks different and a form is never opened in the wrong project by mistake.
   const PJ = params.get('pj') || '';
   const PN = params.get('pn') || '';
   const PC = params.get('pc') || '';
+  const CAT = kind === 'expense' && ['electricity', 'water', 'internet'].includes(params.get('cat')) ? params.get('cat') : '';
   const accent = k => PC || ACCENT[k] || ACCENT.act;
   document.documentElement.style.setProperty('--gold', accent(kind));
   document.documentElement.style.setProperty('--gold-hi', accent(kind));
   document.querySelector('.bar').style.borderBottom = '3px solid ' + accent(kind);
   $('title').textContent = (PN ? PN + ' · ' : '') + T.title;
+  if (CAT) $('title').textContent = ({ electricity: 'Электр энергия', water: 'Сув', internet: 'Интернет' })[CAT] + (PN ? ' · ' + PN : '');
   $('sub').textContent = T.sub;
 
   // Home: big tiles, one tap to each form. Tiles keep the same URL parameters and change only kind.
@@ -246,7 +249,11 @@
     { kind: 'payment', title: 'Оплата (Тулов) - Товар', sub: 'Квитанция рақами билан' },
     { kind: 'actpay', title: 'Оплата (Тулов) - Хизмат', sub: 'Тасдиқланган акт учун' },
     { kind: 'report', title: 'Отчет за день (Кунлик Хисобот)', sub: 'Бугун нима қилинди' },
-    { kind: 'expense', title: 'Кунлик майда харажатлар', sub: 'Мелкие расходы' },
+    { kind: 'expense', title: 'Бошқа харажатлар', sub: 'Мелкие расходы' },
+    { kind: 'expense', cat: 'electricity', title: 'Электр энергия', sub: 'Электр хизмати' },
+    { kind: 'expense', cat: 'water', title: 'Сув', sub: 'Сув хизмати' },
+    { kind: 'expense', cat: 'internet', title: 'Интернет', sub: 'Интернет хизмати' },
+    { kind: 'salary', title: 'Ходимлар маоши', sub: 'Штат маоши' },
   ];
   if (kind === 'home') {
     document.body.classList.add('home');
@@ -256,6 +263,7 @@
     TILES.filter(t => !allowed.length || allowed.includes(t.kind)).forEach(t => {
       hp.set('kind', t.kind);
       if (t.type) hp.set('type', t.type); else hp.delete('type');
+      if (t.cat) hp.set('cat', t.cat); else hp.delete('cat');
       const a = document.createElement('a');
       a.className = 'tile';
       a.style.borderLeftColor = accent(t.kind);
@@ -279,6 +287,7 @@
   const layout = {
     act:      { contract: 1, lot: 1, text: 1 },
     expense:  { contract: 1, amount: 1, text: 1 },
+    salary:   { amount: 1, text: 1 },
     report:   { contract: 1, workers: 1, text: 1 },
     delivery: { contract: 1, lot: 1, noteNo: 1, date: 1, text: 1, confirm: 1 },
     actpay:   { contract: 1, payee: 1 },
@@ -679,6 +688,11 @@
       return { payload: { kind, contract: chosen, amount: amountValue(), note: text, date: $('day').value, confirm: $('confirm').checked,
         payee_name: pname, payee_phone: pphone } };
     }
+    if (kind === 'salary') {
+      if (!text) return { error: 'Ходим исмини ва ойни ёзинг.' };
+      if (amountValue() === null) return { error: 'Суммани бутун сон билан киритинг.' };
+      return { payload: { kind, amount: amountValue(), text } };
+    }
     if (!chosen) return { error: 'Шартномани танланг.' };
     if (kind === 'report') {
       if (workersValue() === null) return { error: 'Одамлар сонини киритинг (0–999).' };
@@ -698,7 +712,8 @@
   };
 
   function send(payload) {
-    if (PJ) payload = JSON.stringify({ ...JSON.parse(payload), pj: PJ }); // the bot checks the project of every form
+    const extra = { ...(PJ ? { pj: PJ } : {}), ...(CAT ? { cat: CAT } : {}) };
+    if (Object.keys(extra).length) payload = JSON.stringify({ ...JSON.parse(payload), ...extra }); // the bot checks the project of every form
     if (tg && tg.sendData) {
       tg.sendData(payload); // Telegram ёпади, бот маълумотни сақлайди.
     } else {
